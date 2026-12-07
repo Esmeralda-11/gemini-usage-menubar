@@ -1,0 +1,15 @@
+# Build artifacts
+GeminiUsageMenuBar.app/
+.build/
+
+# macOS metadata
+.DS_Store
+
+# Runtime logs, temp files & sockets
+*.log
+*.tmp
+*.sock
+
+# Dependencies & editor swap files
+node_modules/
+*.swp

@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini 额度静默桥",
+  "version": "4.3.1",
+  "description": "极简只读扩展：复用当前浏览器合法登录态，将 Gemini 用量余量与重置时刻静默同步至 macOS 菜单栏毛玻璃卡片，不读取也不导出任何账号凭证。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo4QVK4O1b7KVCrxiwACwrgceMyrEaHFAeELwLRQQP+ds+IAIv89963UcetLRf04eyyTCDcVT7hSc5WpWXq2xomkyaPaolkBsxlCLeIAjxCgzuJDKpB+IO21Uah+Avp3x+0EPcf7jnji4gE3ltllVKbsz5dsZ1oOuo9RWyFJtagdHar3x7m/rGbIcaW8ZBCNuQVkxwdq2t0ykmj8gLX/9N6mysRTejBUJvxLAlPtOuxzlSRT6T+ccY2PJO+Oy5VytlsAOF69Va2saymqmM3VwBVbKgsNl/jI5Uhp6gL0pty6DTRVzolp256wcvjzza+McQcdZ83nqMLo+zE2LOyN6IQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/usage*",
+    "https://gemini.google.com/u/*/usage*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/usage*",
+        "https://gemini.google.com/u/*/usage*"
+      ],
+      "js": [
+        "parser.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Gemini 额度静默桥",
+    "default_popup": "popup.html"
+  }
+}
