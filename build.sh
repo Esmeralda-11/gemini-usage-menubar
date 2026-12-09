@@ -1,20 +1,19 @@
-#!/bin/zsh
-set -euo pipefail
+#!/bin/sh
+set -eu
 
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 APP_NAME="GeminiUsageMenuBar"
 DISPLAY_NAME="Gemini 用量"
 BUNDLE_ID="com.esmeralda.gemini-usage-menubar"
-VERSION="4.4.0"
-BUILD_NUMBER="45"
+HOST_NAME="com.esmeralda.gemini_usage_bridge"
+EXT_ID="nnicicidikekpkldgibphoolhpaaegjg"
+VERSION="5.0.0"
+BUILD_NUMBER="50"
 ARCH="$(uname -m)"
 
 case "$ARCH" in
   arm64|x86_64) ;;
-  *)
-    echo "Error: Unsupported architecture '${ARCH}' (expected arm64 or x86_64)." >&2
-    exit 1
-    ;;
+  *) echo "Error: Unsupported architecture '${ARCH}' (expected arm64 or x86_64)." >&2; exit 1 ;;
 esac
 
 if ! command -v swiftc >/dev/null 2>&1; then
@@ -23,9 +22,8 @@ if ! command -v swiftc >/dev/null 2>&1; then
 fi
 SWIFT_VER_LINE="$(swiftc --version 2>/dev/null | head -n 1 || true)"
 SWIFT_MAJOR="$(printf '%s\n' "$SWIFT_VER_LINE" | sed -nE 's/.*Swift version ([0-9]+)\..*/\1/p')"
-if [[ -z "$SWIFT_MAJOR" || "$SWIFT_MAJOR" -lt 6 ]]; then
+if [ -z "$SWIFT_MAJOR" ] || [ "$SWIFT_MAJOR" -lt 6 ]; then
   echo "Error: Swift 6.0+ (Xcode 16+ Command Line Tools) is required, found: ${SWIFT_VER_LINE:-unknown}" >&2
-  echo "Hint: On macOS 14/15, upgrade Command Line Tools via Software Update or xcode-select --install." >&2
   exit 1
 fi
 
@@ -43,21 +41,9 @@ swift "$ROOT_DIR/scripts/make-icon.swift" "$ICONSET_DIR"
 if ! iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns" 2>/dev/null; then
   swift - "$ICONSET_DIR" "$RES_DIR/AppIcon.icns" <<'SWIFT_ICNS'
 import Foundation
-let args = CommandLine.arguments
-let dir = URL(fileURLWithPath: args[1], isDirectory: true)
-let out = URL(fileURLWithPath: args[2])
-let entries: [(String, String)] = [
-    ("icp4", "icon_16x16.png"),
-    ("ic11", "icon_16x16@2x.png"),
-    ("icp5", "icon_32x32.png"),
-    ("ic12", "icon_32x32@2x.png"),
-    ("ic07", "icon_128x128.png"),
-    ("ic13", "icon_128x128@2x.png"),
-    ("ic08", "icon_256x256.png"),
-    ("ic14", "icon_256x256@2x.png"),
-    ("ic09", "icon_512x512.png"),
-    ("ic10", "icon_512x512@2x.png"),
-]
+let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let out = URL(fileURLWithPath: CommandLine.arguments[2])
+let entries = [("icp4","icon_16x16.png"),("ic11","icon_16x16@2x.png"),("icp5","icon_32x32.png"),("ic12","icon_32x32@2x.png"),("ic07","icon_128x128.png"),("ic13","icon_128x128@2x.png"),("ic08","icon_256x256.png"),("ic14","icon_256x256@2x.png"),("ic09","icon_512x512.png"),("ic10","icon_512x512@2x.png")]
 var body = Data()
 for (ostype, name) in entries {
     let png = try Data(contentsOf: dir.appendingPathComponent(name))
@@ -74,50 +60,31 @@ try fileData.write(to: out, options: .atomic)
 SWIFT_ICNS
 fi
 
-echo "[2/5] Compiling Swift 6 native NSPopover app (${ARCH})..."
-swiftc \
-  -swift-version 6 \
-  -O \
-  -target "${ARCH}-apple-macosx14.0" \
-  -framework AppKit \
-  -framework SwiftUI \
-  "$ROOT_DIR"/Sources/*.swift \
-  -o "$MACOS_DIR/$APP_NAME"
+echo "[2/5] Compiling pure-Swift 6 app & Native Messaging host (${ARCH})..."
+swiftc -swift-version 6 -O -target "${ARCH}-apple-macosx14.0" \
+  -framework AppKit -framework SwiftUI \
+  "$ROOT_DIR"/Sources/*.swift -o "$MACOS_DIR/$APP_NAME"
 
 echo "[3/5] Writing Info.plist (v${VERSION}, build ${BUILD_NUMBER}) & bundling chrome-bridge..."
-rm -rf "$RES_DIR/chrome-bridge"
 cp -R "$ROOT_DIR/chrome-bridge" "$RES_DIR/chrome-bridge"
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>zh_CN</string>
-  <key>CFBundleDisplayName</key>
-  <string>${DISPLAY_NAME}</string>
-  <key>CFBundleExecutable</key>
-  <string>${APP_NAME}</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIdentifier</key>
-  <string>${BUNDLE_ID}</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>${DISPLAY_NAME}</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>${VERSION}</string>
-  <key>CFBundleVersion</key>
-  <string>${BUILD_NUMBER}</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
-  <key>LSUIElement</key>
-  <true/>
-  <key>NSHighResolutionCapable</key>
-  <true/>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+  <key>CFBundleDisplayName</key><string>${DISPLAY_NAME}</string>
+  <key>CFBundleExecutable</key><string>${APP_NAME}</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>${DISPLAY_NAME}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 EOF
@@ -125,9 +92,58 @@ EOF
 if [ "${SKIP_REGISTER:-0}" = "1" ]; then
   echo "[4/5] Skipping Chrome Native Messaging registration (SKIP_REGISTER=1)..."
 else
-  echo "[4/5] Registering Chrome Native Messaging bridge..."
-  chmod +x "$ROOT_DIR/register-bridge.sh" "$ROOT_DIR/bridge/run-bridge-host.sh"
-  "$ROOT_DIR/register-bridge.sh"
+  echo "[4/5] Registering pure-Swift Chrome Native Messaging host..."
+  STATE_DIR="$HOME/.gemini-usage"
+  LOCAL_HOST_DIR="$STATE_DIR/host"
+  HOST_BIN="$LOCAL_HOST_DIR/gemini-usage-host"
+  LOCAL_EXT_DIR="$STATE_DIR/chrome-bridge"
+  mkdir -p "$STATE_DIR/hosts" "$STATE_DIR/snapshots" "$LOCAL_HOST_DIR"
+  chmod 700 "$STATE_DIR" "$STATE_DIR/hosts" "$STATE_DIR/snapshots" "$LOCAL_HOST_DIR"
+  rm -f "$LOCAL_HOST_DIR/bridge-host.mjs" "$LOCAL_HOST_DIR/run-bridge-host.sh" "$LOCAL_HOST_DIR/parser.js" "$LOCAL_HOST_DIR/node-path"
+
+  HOST_TMP="${HOST_BIN}.tmp.$$"
+  cp "$MACOS_DIR/$APP_NAME" "$HOST_TMP"
+  chmod 700 "$HOST_TMP"
+  xattr -c "$HOST_TMP" 2>/dev/null || true
+  codesign --force --sign - --identifier "com.esmeralda.gemini-usage-host" "$HOST_TMP"
+  mv -f "$HOST_TMP" "$HOST_BIN"
+
+  EXT_TMP="${LOCAL_EXT_DIR}.tmp.$$"
+  rm -rf "$EXT_TMP"
+  cp -R "$ROOT_DIR/chrome-bridge" "$EXT_TMP"
+  chmod 700 "$EXT_TMP"
+  xattr -cr "$EXT_TMP" 2>/dev/null || true
+  if [ -d "$LOCAL_EXT_DIR" ]; then
+    EXT_OLD="${LOCAL_EXT_DIR}.old.$$"
+    rm -rf "$EXT_OLD"
+    mv "$LOCAL_EXT_DIR" "$EXT_OLD"
+    mv "$EXT_TMP" "$LOCAL_EXT_DIR"
+    rm -rf "$EXT_OLD"
+  else
+    mv "$EXT_TMP" "$LOCAL_EXT_DIR"
+  fi
+
+  TARGET_DIR="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+  MANIFEST_PATH="$TARGET_DIR/${HOST_NAME}.json"
+  mkdir -p "$TARGET_DIR"
+  chmod 700 "$TARGET_DIR" 2>/dev/null || true
+  cat > "$MANIFEST_PATH" <<EOF
+{
+  "name": "${HOST_NAME}",
+  "description": "Gemini Usage MenuBar Pure-Swift Native Messaging Host",
+  "path": "${HOST_BIN}",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://${EXT_ID}/"
+  ]
+}
+EOF
+  chmod 600 "$MANIFEST_PATH"
+  xattr -c "$MANIFEST_PATH" 2>/dev/null || true
+  echo "Registered: $MANIFEST_PATH -> $HOST_BIN"
+
+  "$MACOS_DIR/$APP_NAME" --sync-profiles-cache
+  "$MACOS_DIR/$APP_NAME" --probe-host "$HOST_BIN"
 fi
 
 SIGN_ID="${CODESIGN_IDENTITY:-}"
@@ -140,6 +156,5 @@ else
 fi
 
 rm -rf "$ROOT_DIR/.build"
-
 echo "Built: $APP_BUNDLE (v${VERSION}, build ${BUILD_NUMBER}, ${ARCH})"
 ls -lh "$MACOS_DIR/$APP_NAME" "$RES_DIR/AppIcon.icns"

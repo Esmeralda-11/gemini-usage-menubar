@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - Gemini Usage MenuBar Entry Point (v4.4.0)
+// MARK: - Gemini Usage MenuBar Entry Point (v5.0.0 Pure-Swift)
 
-MainActor.assumeIsolated {
-    AppEntryPoint.main()
-}
+AppEntryPoint.main()
