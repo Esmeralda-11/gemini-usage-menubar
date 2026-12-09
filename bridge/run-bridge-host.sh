@@ -16,7 +16,8 @@ if [ -z "${HOME:-}" ]; then
       if [ -n "$_gu_user" ] && [ -d "/Users/$_gu_user" ]; then
         HOME="/Users/$_gu_user"
       else
-        HOME="/tmp"
+        echo "[host-boot] ERROR: Cannot resolve valid user HOME directory; refusing /tmp fallback." >&2
+        exit 1
       fi
       ;;
   esac
@@ -33,31 +34,40 @@ fi
 chmod 600 "$LOG_FILE" 2>/dev/null || true
 exec 2>>"$LOG_FILE"
 
+is_node18_plus() {
+  _cand="$1"
+  [ -n "$_cand" ] && [ -x "$_cand" ] || return 1
+  _maj="$("$_cand" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  case "$_maj" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$_maj" -ge 18 ]
+}
+
 RESOLVED_NODE=""
 
 # 1. Explicit NODE_BIN environment variable
-if [ -n "${NODE_BIN:-}" ] && [ -x "$NODE_BIN" ]; then
+if is_node18_plus "${NODE_BIN:-}"; then
   RESOLVED_NODE="$NODE_BIN"
 fi
 
 # 2. Current PATH lookup
 if [ -z "$RESOLVED_NODE" ]; then
   _path_node="$(command -v node 2>/dev/null || true)"
-  if [ -n "$_path_node" ] && [ -x "$_path_node" ]; then
+  if is_node18_plus "$_path_node"; then
     RESOLVED_NODE="$_path_node"
   fi
 fi
 
-# 3-8. Standard macOS & Node version manager locations
+# 3-7. Standard macOS & Node version manager locations
 if [ -z "$RESOLVED_NODE" ]; then
   for _candidate in \
     "/opt/homebrew/bin/node" \
     "/usr/local/bin/node" \
     "$HOME/.local/bin/node" \
-    "$HOME/.hermes/node/bin/node" \
     "$HOME/.volta/bin/node" \
     "$HOME/.fnm/current/bin/node"; do
-    if [ -x "$_candidate" ]; then
+    if is_node18_plus "$_candidate"; then
       RESOLVED_NODE="$_candidate"
       break
     fi
@@ -105,14 +115,14 @@ fi
 # 10. Optional local fallback recorded during register-bridge.sh
 if [ -z "$RESOLVED_NODE" ] && [ -r "$HOST_DIR/node-path" ]; then
   IFS= read -r _saved_node < "$HOST_DIR/node-path" || true
-  if [ -n "${_saved_node:-}" ] && [ -x "$_saved_node" ]; then
+  if is_node18_plus "${_saved_node:-}"; then
     RESOLVED_NODE="$_saved_node"
   fi
 fi
 
 if [ -z "$RESOLVED_NODE" ]; then
   _ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "unknown-time")"
-  printf '[%s] [host-boot] ERROR: Node.js executable not found. Checked NODE_BIN, command -v node, /opt/homebrew/bin/node, /usr/local/bin/node, $HOME/.local/bin/node, $HOME/.hermes/node/bin/node, $HOME/.volta/bin/node, $HOME/.fnm/current/bin/node, and $HOME/.nvm/versions/node/*/bin/node.\n' "$_ts" >> "$LOG_FILE"
+  printf '[%s] [host-boot] ERROR: Node.js >= 18 executable not found. Checked NODE_BIN, PATH, /opt/homebrew/bin/node, /usr/local/bin/node, $HOME/.local/bin/node, $HOME/.volta/bin/node, $HOME/.fnm/current/bin/node, and $HOME/.nvm/versions/node/*/bin/node.\n' "$_ts" >> "$LOG_FILE"
   exit 127
 fi
 

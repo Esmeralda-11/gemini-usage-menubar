@@ -19,7 +19,6 @@ find_node_bin() {
     "/opt/homebrew/bin/node"
     "/usr/local/bin/node"
     "$HOME/.local/bin/node"
-    "$HOME/.hermes/node/bin/node"
     "$HOME/.volta/bin/node"
     "$HOME/.fnm/current/bin/node"
   )
@@ -62,8 +61,8 @@ HOST_SCRIPT="$LOCAL_HOST_DIR/bridge-host.mjs"
 HOST_PARSER="$LOCAL_HOST_DIR/parser.js"
 NODE_FALLBACK_FILE="$LOCAL_HOST_DIR/node-path"
 
-mkdir -p "$STATE_DIR" "$STATE_DIR/hosts" "$LOCAL_HOST_DIR"
-chmod 700 "$STATE_DIR" "$STATE_DIR/hosts" "$LOCAL_HOST_DIR"
+mkdir -p "$STATE_DIR" "$STATE_DIR/hosts" "$STATE_DIR/snapshots" "$LOCAL_HOST_DIR"
+chmod 700 "$STATE_DIR" "$STATE_DIR/hosts" "$STATE_DIR/snapshots" "$LOCAL_HOST_DIR"
 
 # Sync a stable local copy of chrome-bridge into ~/.gemini-usage/chrome-bridge so
 # moving the app to /Applications or deleting the build checkout never breaks "Open Extension Folder".
@@ -82,16 +81,12 @@ chmod 700 "$HOST_EXEC" "$HOST_SCRIPT"
 chmod 600 "$HOST_PARSER" "$NODE_FALLBACK_FILE"
 xattr -c "$HOST_EXEC" "$HOST_SCRIPT" "$HOST_PARSER" "$NODE_FALLBACK_FILE" 2>/dev/null || true
 
-for BASE in \
-  "$HOME/Library/Application Support/Google/Chrome" \
-  "$HOME/Library/Application Support/Microsoft Edge" \
-  "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"; do
-  if [[ -d "$BASE" ]]; then
-    TARGET_DIR="$BASE/NativeMessagingHosts"
-    MANIFEST_PATH="$TARGET_DIR/${HOST_NAME}.json"
-    mkdir -p "$TARGET_DIR"
-    chmod 700 "$TARGET_DIR" 2>/dev/null || true
-    cat > "$MANIFEST_PATH" <<EOF
+CHROME_BASE="$HOME/Library/Application Support/Google/Chrome"
+TARGET_DIR="$CHROME_BASE/NativeMessagingHosts"
+MANIFEST_PATH="$TARGET_DIR/${HOST_NAME}.json"
+mkdir -p "$TARGET_DIR"
+chmod 700 "$TARGET_DIR" 2>/dev/null || true
+cat > "$MANIFEST_PATH" <<EOF
 {
   "name": "${HOST_NAME}",
   "description": "Gemini Usage MenuBar Native Messaging Bridge",
@@ -102,11 +97,27 @@ for BASE in \
   ]
 }
 EOF
-    chmod 600 "$MANIFEST_PATH"
-    xattr -c "$MANIFEST_PATH" 2>/dev/null || true
-    echo "Registered: $MANIFEST_PATH -> $HOST_EXEC"
-  fi
-done
+chmod 600 "$MANIFEST_PATH"
+xattr -c "$MANIFEST_PATH" 2>/dev/null || true
+echo "Registered: $MANIFEST_PATH -> $HOST_EXEC"
+
+# Snapshot zero-PII Chrome profile directory list (dir + displayName + extensionInstalled, NEVER emails)
+# into ~/.gemini-usage/chrome-profiles-cache.json (0600) so macOS 15+ App Data Protection never
+# blocks the menu bar app or Native Messaging host from discovering profiles.
+"$REAL_NODE" --input-type=module - "$HOST_SCRIPT" <<'JS'
+import { pathToFileURL } from "node:url";
+
+const hostScript = process.argv[2];
+try {
+  const mod = await import(pathToFileURL(hostScript).href);
+  if (typeof mod.discoverChromeProfiles === "function" && typeof mod.writeChromeProfilesCache === "function") {
+    const profiles = mod.discoverChromeProfiles(undefined, { allowCacheWrite: false });
+    if (profiles.length > 0 && mod.writeChromeProfilesCache(profiles)) {
+      console.log(`Synced Chrome profiles cache: ${profiles.length} profile(s)`);
+    }
+  }
+} catch {}
+JS
 
 # Built-in clean-env (env -i HOME="$HOME") Native Messaging framing self-test
 "$REAL_NODE" - "$HOST_EXEC" <<'JS'
@@ -134,16 +145,23 @@ if (out.length < 4) {
   process.exit(1);
 }
 
-const frameLen = out.readUInt32LE(0);
-const payload = JSON.parse(out.subarray(4, 4 + frameLen).toString("utf8"));
-if (payload.type !== "pong") {
-  console.error(`Self-test failed: unexpected reply ${JSON.stringify(payload)}`);
+const frames = [];
+let offset = 0;
+while (offset + 4 <= out.length) {
+  const frameLen = out.readUInt32LE(offset);
+  if (offset + 4 + frameLen > out.length) break;
+  frames.push(JSON.parse(out.subarray(offset + 4, offset + 4 + frameLen).toString("utf8")));
+  offset += 4 + frameLen;
+}
+const payload = frames.find((f) => f && f.type === "pong");
+if (!payload) {
+  console.error(`Self-test failed: no pong frame in ${JSON.stringify(frames)}`);
   process.exit(1);
 }
-if (payload.schemaVersion !== undefined && payload.schemaVersion !== 4) {
-  console.error(`Self-test failed: expected schemaVersion 4, got ${JSON.stringify(payload)}`);
+if (payload.schemaVersion !== undefined && payload.schemaVersion !== 5) {
+  console.error(`Self-test failed: expected schemaVersion 5, got ${JSON.stringify(payload)}`);
   process.exit(1);
 }
 
-console.log(`Native Messaging env -i self-test: OK (v${payload.schemaVersion ?? 4} pong from pid=${payload.pid ?? "unknown"})`);
+console.log(`Native Messaging env -i self-test: OK (v${payload.schemaVersion ?? 5} pong from pid=${payload.pid ?? "unknown"}, profile=${payload.boundProfileDir ?? "unbound"})`);
 JS

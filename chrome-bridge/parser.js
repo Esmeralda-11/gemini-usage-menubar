@@ -1,5 +1,5 @@
 /**
- * Shared Gemini Usage DOM Parser & Mathematical Invariant Normalizer (v4.3.1).
+ * Shared Gemini Usage DOM Parser & Mathematical Invariant Normalizer (v4.4.0).
  * Single source of truth used by:
  *   - chrome-bridge/background.js (active reuse / silent fetch)
  *   - chrome-bridge/content.js (passive sync)
@@ -62,7 +62,6 @@
   const JUNK_LINE_RE =
     /^(info|info_outline|help|help_outline|open_in_new|refresh|error|warning|check|close|more_vert|expand_more|expand_less|menu|Gemini|设置|Settings|帮助|Help|了解详情|Learn more)$/i;
 
-  const USAGE_ANCHOR_HINT_RE = /(当前用量|每周限额|每周用量|current\s+usage|weekly\s+limit|weekly\s+usage)/i;
   const EXACT_WEEKLY_TITLE_RE = /^(每周用量|本周用量|每周上限|每周限额|每周额度|周用量|weekly\s+usage|weekly\s+limit|7[\s-]*day\s+usage)$/i;
   const EXACT_CURRENT_TITLE_RE = /^(当前用量|当前上限|当前额度|当前使用量|本次用量|current\s+usage|current\s+limit|session\s+usage|5[\s-]*hour\s+usage)$/i;
   const WEEKLY_HEADING_RE = /(?:^|[\s·：:])(每周用量|每周限额|每周上限|每周额度|每周|本周|周用量|周限额|7\s*天|weekly(?:\s+usage|\s+limit)?|7[\s-]*day)/i;

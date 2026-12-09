@@ -1,8 +1,11 @@
 const HOST_NAME = 'com.esmeralda.gemini_usage_bridge';
 const RECONNECT_ALARM = 'gemini_usage_keepalive';
+const CANONICAL_USAGE_URL = 'https://gemini.google.com/usage';
+const CANONICAL_TAB_PATH_RE = /^(?:\/u\/0)?\/usage$/;
 const VALID_USAGE_PATH_RE = /^(?:\/u\/\d+)?\/usage$/;
-const REDIRECT_CACHE_TTL_MS = 30 * 60_000;
+const HEX_NONCE_RE = /^[0-9a-f]{16,64}$/i;
 const PORT_MIN_RECONNECT_AGE_MS = 3_000;
+const STORAGE_PROFILE_KEY = 'boundProfileDir';
 
 let nativePort = null;
 let portOpenedAt = 0;
@@ -11,19 +14,52 @@ let lastPongAt = 0;
 let lastErrorMessage = '';
 let lastHostSnapshot = null;
 let lastHostConfig = null;
+let lastBoundProfileDir = null;
+let lastAvailableProfiles = [];
+let cachedBoundProfileDir = null;
 let fetchInProgress = false;
 let activeSilentTabId = null;
+let pendingReqResolvers = new Map();
+let nextReqId = 1;
 let pendingPingResolvers = [];
 
-// Remembers verified "/u/1/usage" -> "/u/0/usage" redirects so open tabs can be reused cleanly
-const resolvedAccountMap = new Map();
+const storageReadyPromise = (async () => {
+  try {
+    const stored = await chrome.storage.local.get([STORAGE_PROFILE_KEY]);
+    const val = stored && typeof stored[STORAGE_PROFILE_KEY] === 'string'
+      ? stored[STORAGE_PROFILE_KEY].trim()
+      : '';
+    if (val) {
+      cachedBoundProfileDir = val;
+      if (!lastBoundProfileDir) lastBoundProfileDir = val;
+    }
+  } catch {}
+  return cachedBoundProfileDir;
+})();
 
-function validateUsageUrl(rawUrl) {
+function persistBoundProfileDir(profileDir) {
+  const clean = typeof profileDir === 'string' ? profileDir.trim() : '';
+  if (clean) {
+    cachedBoundProfileDir = clean;
+    lastBoundProfileDir = clean;
+    try {
+      chrome.storage.local.set({ [STORAGE_PROFILE_KEY]: clean });
+    } catch {}
+  } else if (profileDir === null) {
+    cachedBoundProfileDir = null;
+    lastBoundProfileDir = null;
+    try {
+      chrome.storage.local.remove([STORAGE_PROFILE_KEY]);
+    } catch {}
+  }
+}
+
+function validateCanonicalPassiveUrl(rawUrl) {
   try {
     const u = new URL(String(rawUrl || ''));
     if (u.protocol !== 'https:' || u.hostname !== 'gemini.google.com') return null;
     if (u.port !== '' || u.username !== '' || u.password !== '') return null;
-    if (!VALID_USAGE_PATH_RE.test(u.pathname)) return null;
+    if (!CANONICAL_TAB_PATH_RE.test(u.pathname)) return null;
     return u.toString();
   } catch {
     return null;
@@ -50,52 +86,40 @@ function translateHostError(raw) {
   return '本地桥接暂未就绪，请点击「检测连接」';
 }
 
-function rememberRedirect(targetPathname, actualPathname) {
-  if (
-    targetPathname &&
-    actualPathname &&
-    VALID_USAGE_PATH_RE.test(targetPathname) &&
-    VALID_USAGE_PATH_RE.test(actualPathname)
-  ) {
-    resolvedAccountMap.set(targetPathname, {
-      actualPathname,
-      verifiedAtMs: Date.now(),
-    });
-  }
-}
-
-function getAcceptedPathnames(targetPathname) {
-  const accepted = new Set([targetPathname]);
-  if (targetPathname === '/usage') accepted.add('/u/0/usage');
-
-  const cached = resolvedAccountMap.get(targetPathname);
-  if (cached && Date.now() - cached.verifiedAtMs <= REDIRECT_CACHE_TTL_MS) {
-    accepted.add(cached.actualPathname);
-  }
-  return accepted;
-}
-
 function buildPopupPayload(connected, error = '') {
   return {
     connected,
     error,
     hostPid,
     fetchInProgress,
+    boundProfileDir: lastBoundProfileDir || cachedBoundProfileDir || null,
+    availableProfiles: lastAvailableProfiles,
     snapshot: lastHostSnapshot,
     config: lastHostConfig,
   };
 }
 
-function flushPingResolvers(payload) {
+function flushPingResolvers(payload, reqId = null) {
+  if (typeof reqId === 'number' && pendingReqResolvers.has(reqId)) {
+    const fn = pendingReqResolvers.get(reqId);
+    pendingReqResolvers.delete(reqId);
+    fn(payload);
+    return;
+  }
   const list = pendingPingResolvers;
   pendingPingResolvers = [];
   for (const fn of list) fn(payload);
+  if (!payload?.connected && pendingReqResolvers.size > 0) {
+    const reqList = Array.from(pendingReqResolvers.values());
+    pendingReqResolvers.clear();
+    for (const fn of reqList) fn(payload);
+  }
 }
 
 /**
  * Single-instance native port manager:
- * Never tears down a freshly created port during MV3 top-level + onInstalled + onStartup bursts,
- * eliminating the 1ms dual-PID spawn storm in host-boot.log.
+ * Sends isolated chrome.storage.local boundProfileDir in hello, handles single-profile
+ * auto-bind & hash-nonce claim_bind replies, and NEVER runs periodic background usage fetches.
  */
 function connectNativeHost(options = {}) {
   const manualForce = Boolean(options.manualForce);
@@ -118,21 +142,47 @@ function connectNativeHost(options = {}) {
 
     port.onMessage.addListener((msg) => {
       if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'profile_resolved') {
+        if (typeof msg.profileDir === 'string' && msg.profileDir) {
+          persistBoundProfileDir(msg.profileDir);
+        } else if (msg.profileDir === null) {
+          persistBoundProfileDir(null);
+        }
+        return;
+      }
+
       if (msg.type === 'pong' || msg.type === 'state_sync') {
         lastPongAt = Date.now();
         lastErrorMessage = '';
         if (typeof msg.pid === 'number') hostPid = msg.pid;
-        if (msg.snapshot && typeof msg.snapshot === 'object') lastHostSnapshot = msg.snapshot;
-        if (msg.config && typeof msg.config === 'object') lastHostConfig = msg.config;
-        if (typeof msg.inFlight === 'boolean' && !msg.inFlight) {
-          // Keep extension fetchInProgress authoritative while tab work runs
+        if ('boundProfileDir' in msg) {
+          if (typeof msg.boundProfileDir === 'string' && msg.boundProfileDir) {
+            if (msg.boundProfileDir !== cachedBoundProfileDir) {
+              persistBoundProfileDir(msg.boundProfileDir);
+            } else {
+              lastBoundProfileDir = msg.boundProfileDir;
+            }
+          } else {
+            lastBoundProfileDir = null;
+          }
         }
-        flushPingResolvers(buildPopupPayload(true, ''));
+        if (Array.isArray(msg.availableProfiles)) {
+          lastAvailableProfiles = msg.availableProfiles;
+        }
+        if (msg.snapshot && typeof msg.snapshot === 'object') {
+          lastHostSnapshot = msg.snapshot;
+        }
+        if (msg.config && typeof msg.config === 'object') {
+          lastHostConfig = msg.config;
+        }
+        const replyErr = msg.conflictError ? String(msg.conflictError) : '';
+        flushPingResolvers(buildPopupPayload(true, replyErr), typeof msg.reqId === 'number' ? msg.reqId : null);
         return;
       }
+
       if (msg.type === 'fetch_usage') {
-        const fallbackUrl = lastHostConfig?.targetURL || 'https://gemini.google.com/usage';
-        handleFetchUsage(msg.url || fallbackUrl);
+        handleFetchUsage();
       }
     });
 
@@ -147,7 +197,18 @@ function connectNativeHost(options = {}) {
       flushPingResolvers(buildPopupPayload(false, translateHostError(errMsg)));
     });
 
-    port.postMessage({ type: 'hello', ts: Date.now() });
+    storageReadyPromise.then((storedDir) => {
+      if (nativePort === port) {
+        try {
+          port.postMessage({
+            type: 'hello',
+            profileDir: cachedBoundProfileDir || storedDir || null,
+            ts: Date.now(),
+          });
+        } catch {}
+      }
+    });
+
     return port;
   } catch (e) {
     nativePort = null;
@@ -158,30 +219,46 @@ function connectNativeHost(options = {}) {
   }
 }
 
-function probeConnection(manualForce = false) {
+async function sendHostMessageWithReply(messageObj, manualForce = false) {
+  if (manualForce && nativePort) {
+    const portAge = Date.now() - portOpenedAt;
+    if (portAge >= PORT_MIN_RECONNECT_AGE_MS) {
+      try { nativePort.disconnect(); } catch {}
+      nativePort = null;
+      lastPongAt = 0;
+      hostPid = null;
+      await sleep(150);
+    }
+  }
+
   return new Promise((resolve) => {
-    const port = connectNativeHost({ manualForce });
+    const port = connectNativeHost({ manualForce: false });
     if (!port) {
       resolve(buildPopupPayload(false, translateHostError(lastErrorMessage) || '无法拉起本地桥接进程'));
       return;
     }
 
+    const reqId = nextReqId++;
     let settled = false;
     const finish = (res) => {
       if (settled) return;
       settled = true;
-      const idx = pendingPingResolvers.indexOf(finish);
-      if (idx >= 0) pendingPingResolvers.splice(idx, 1);
+      pendingReqResolvers.delete(reqId);
       resolve(res);
     };
 
-    pendingPingResolvers.push(finish);
-    try {
-      port.postMessage({ type: 'ping', ts: Date.now() });
-    } catch (e) {
-      finish(buildPopupPayload(false, translateHostError(e?.message || lastErrorMessage)));
-      return;
-    }
+    pendingReqResolvers.set(reqId, finish);
+    storageReadyPromise.then(() => {
+      if (nativePort !== port) {
+        finish(buildPopupPayload(false, translateHostError(lastErrorMessage) || '本地桥接已断开'));
+        return;
+      }
+      try {
+        port.postMessage({ ...messageObj, reqId });
+      } catch (e) {
+        finish(buildPopupPayload(false, translateHostError(e?.message || lastErrorMessage)));
+      }
+    });
 
     setTimeout(() => {
       finish(
@@ -190,31 +267,41 @@ function probeConnection(manualForce = false) {
           translateHostError(lastErrorMessage) || (nativePort ? '' : '本地桥接响应超时')
         )
       );
-    }, 900);
+    }, 1050);
   });
+}
+
+function probeConnection(manualForce = false) {
+  return sendHostMessageWithReply(
+    {
+      type: 'ping',
+      profileDir: cachedBoundProfileDir || null,
+      ts: Date.now(),
+    },
+    manualForce
+  );
 }
 
 function sendResultToHost(result) {
   const port = connectNativeHost();
   if (!port) return;
-  try {
-    port.postMessage({
-      type: 'usage_result',
-      ...result,
-    });
-  } catch {
-    nativePort = null;
-  }
+  storageReadyPromise.then(() => {
+    if (nativePort !== port) return;
+    try {
+      port.postMessage({
+        type: 'usage_result',
+        ...result,
+      });
+    } catch {
+      nativePort = null;
+    }
+  });
 }
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/**
- * Single-roundtrip parser execution when content_scripts or prior poll already loaded parser.js;
- * injects parser.js file only once per document lifecycle if missing.
- */
 async function runParserInTab(tabId, staleNonce = '') {
   const [probe] = await chrome.scripting.executeScript({
     target: { tabId },
@@ -268,20 +355,20 @@ async function pollTabForUsage(tabId, maxWaitMs = 13_000, staleNonce = '') {
       if (tab.url) {
         const parsed = new URL(tab.url);
         if (parsed.hostname === 'accounts.google.com') {
-          return { ok: false, errorCode: 'auth_required', errorText: '请在当前浏览器登录 Google 账号' };
+          return { ok: false, errorCode: 'auth_required', errorText: '请在当前 Chrome 配置登录 Google 账号' };
         }
         if (parsed.hostname !== 'gemini.google.com') {
           await sleep(250);
           continue;
         }
-        if (!VALID_USAGE_PATH_RE.test(parsed.pathname)) {
+        if (!CANONICAL_TAB_PATH_RE.test(parsed.pathname)) {
           if (tab.status === 'complete') {
             nonUsageCompletePolls++;
             if (nonUsageCompletePolls >= 4) {
               return {
                 ok: false,
-                errorCode: 'redirected_away',
-                errorText: '目标账号被重定向至非用量页，请确认该账号可用',
+                errorCode: VALID_USAGE_PATH_RE.test(parsed.pathname) ? 'non_canonical_account_path' : 'redirected_away',
+                errorText: '当前账号被重定向至非默认用量页，请确认当前 Chrome 配置主账号已开通额度页',
               };
             }
           }
@@ -290,8 +377,6 @@ async function pollTabForUsage(tabId, maxWaitMs = 13_000, staleNonce = '') {
         }
         nonUsageCompletePolls = 0;
 
-        // Do NOT block exclusively on tab.status === "complete":
-        // background tabs stream beacons slowly, while quota DOM cards hydrate much earlier.
         const result = await runParserInTab(tabId, staleNonce);
         if (result?.reason !== 'waiting_reload') {
           successfulDomReads++;
@@ -347,36 +432,44 @@ async function pollTabForUsage(tabId, maxWaitMs = 13_000, staleNonce = '') {
   return {
     ok: false,
     errorCode: 'parse_timeout',
-    errorText: '未检测到额度数字，请确认当前浏览器已登录目标账号',
+    errorText: '未检测到额度数字，请确认当前 Chrome 配置已登录账号',
     ...(lastDomDiag ? { diag: lastDomDiag } : {}),
   };
 }
 
-async function findReusableUsageTab(targetPathname) {
+/**
+ * Every Chrome Profile is an isolated cookie jar reading canonical https://gemini.google.com/usage
+ * (which Google internally redirects to /u/0/usage for the logged-in profile).
+ * Strictly reuses ONLY tabs whose pathname is /usage or /u/0/usage.
+ */
+async function findReusableUsageTab() {
   try {
     const tabs = await chrome.tabs.query({
       url: ['https://gemini.google.com/usage*', 'https://gemini.google.com/u/*/usage*'],
     });
     if (!Array.isArray(tabs) || tabs.length === 0) return null;
 
-    const accepted = getAcceptedPathnames(targetPathname);
-    let exactMatch = null;
-    let redirectMatch = null;
+    let focusedWinId = null;
+    try {
+      const wins = await chrome.windows.getAll({ windowTypes: ['normal'] });
+      focusedWinId = wins.find((w) => w.focused)?.id ?? null;
+    } catch {}
 
+    let backgroundCandidate = null;
     for (const t of tabs) {
       if (!t?.id || !t.url) continue;
       try {
         const p = new URL(t.url).pathname;
-        if (p === targetPathname) {
-          exactMatch = t;
-          break;
+        if (p !== '/usage' && p !== '/u/0/usage') continue;
+        // Avoid reloading the tab the user is actively viewing in the focused window
+        if (t.active && (focusedWinId === null || t.windowId === focusedWinId)) {
+          continue;
         }
-        if (accepted.has(p) && !redirectMatch) {
-          redirectMatch = t;
-        }
+        backgroundCandidate = t;
+        break;
       } catch {}
     }
-    return exactMatch || redirectMatch;
+    return backgroundCandidate;
   } catch {
     return null;
   }
@@ -389,24 +482,17 @@ async function pickLeastIntrusiveWindowId() {
   return (backgroundWin || wins[0]).id ?? null;
 }
 
-async function handleFetchUsage(rawTargetUrl) {
-  const safeUrl = validateUsageUrl(rawTargetUrl);
-  if (!safeUrl) {
-    sendResultToHost({ ok: false, errorCode: 'invalid_url', errorText: '目标网址不合法', source: 'silent_tab' });
-    return;
-  }
+async function handleFetchUsage() {
   if (fetchInProgress) {
     sendResultToHost({ ok: false, errorCode: 'busy', errorText: '正在同步中，请稍候', source: 'silent_tab' });
     return;
   }
 
   fetchInProgress = true;
-  const targetPathname = new URL(safeUrl).pathname;
   let createdTabId = null;
 
   try {
-    // 1. Zero-flicker path: reuse an already-open Gemini usage tab in place (zero new tabs created)
-    const existingTab = await findReusableUsageTab(targetPathname);
+    const existingTab = await findReusableUsageTab();
     if (existingTab?.id) {
       const reloadNonce = `r_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       let nonceStamped = false;
@@ -419,46 +505,38 @@ async function handleFetchUsage(rawTargetUrl) {
         nonceStamped = true;
       } catch {}
 
-      // Only reuse the open tab when staleNonce stamped cleanly; otherwise fall back to a fresh background tab
       if (nonceStamped) {
         activeSilentTabId = existingTab.id;
         await chrome.tabs.reload(existingTab.id);
         await sleep(180);
         const res = await pollTabForUsage(existingTab.id, 12_500, reloadNonce);
-        if (res?.ok && res.accountPath) {
-          rememberRedirect(targetPathname, res.accountPath);
-        }
         sendResultToHost({ ...res, source: 'silent_tab' });
         return;
       }
     }
 
-    // 2. Clean background tab path: prefer unfocused window, close immediately once 2 cards hydrate
     const windowId = await pickLeastIntrusiveWindowId();
     if (windowId === null) {
       sendResultToHost({
         ok: false,
         errorCode: 'no_browser_window',
-        errorText: '请先打开一个 Chrome 浏览器窗口后再刷新',
+        errorText: '请先打开当前 Chrome 配置窗口后再刷新',
         source: 'silent_tab',
       });
       return;
     }
 
-    const tab = await chrome.tabs.create({ windowId, url: safeUrl, active: false, index: 9999 });
+    const tab = await chrome.tabs.create({ windowId, url: CANONICAL_USAGE_URL, active: false, index: 9999 });
     createdTabId = tab.id ?? null;
     activeSilentTabId = createdTabId;
 
     const res = await pollTabForUsage(createdTabId, 13_500);
-    if (res?.ok && res.accountPath) {
-      rememberRedirect(targetPathname, res.accountPath);
-    }
     sendResultToHost({ ...res, source: 'silent_tab' });
   } catch (err) {
     const diag = sanitizeDiagReason(err);
     const errorText =
       diag === 'no_browser_window'
-        ? '请先打开一个 Chrome 浏览器窗口后再刷新'
+        ? '请先打开当前 Chrome 配置窗口后再刷新'
         : '后台同步遇到异常，请确认浏览器窗口已打开后重试';
     sendResultToHost({
       ok: false,
@@ -475,6 +553,9 @@ async function handleFetchUsage(rawTargetUrl) {
   }
 }
 
+/**
+ * Keepalive alarm ONLY maintains the Native Messaging pipe; it NEVER fetches usage in the background.
+ */
 function ensureKeepaliveAlarm() {
   chrome.alarms.get(RECONNECT_ALARM, (existing) => {
     if (!existing) {
@@ -483,15 +564,63 @@ function ensureKeepaliveAlarm() {
   });
 }
 
+let lastClaimedBindNonce = '';
+
+function dispatchClaimBindNonce(rawNonce) {
+  if (typeof rawNonce !== 'string' || !HEX_NONCE_RE.test(rawNonce)) return false;
+  const nonce = rawNonce.toLowerCase();
+  if (nonce === lastClaimedBindNonce) return true;
+  const port = connectNativeHost();
+  if (!port) return false;
+  storageReadyPromise.then(() => {
+    const activePort = nativePort || connectNativeHost();
+    if (!activePort) return;
+    try {
+      activePort.postMessage({ type: 'claim_bind', nonce, ts: Date.now() });
+      lastClaimedBindNonce = nonce;
+    } catch {}
+  });
+  return true;
+}
+
+function tryCaptureBindNonceFromUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.includes('#gum_bind=')) return;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' || u.hostname !== 'gemini.google.com') return;
+    const m = /^#gum_bind=([0-9a-f]{16,64})$/i.exec(u.hash || '');
+    if (m) {
+      dispatchClaimBindNonce(m[1]);
+    }
+  } catch {}
+}
+
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo?.url) {
+    tryCaptureBindNonceFromUrl(changeInfo.url);
+  } else if (tab?.url) {
+    tryCaptureBindNonceFromUrl(tab.url);
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === 'claim_bind') {
+    if (sender?.id !== chrome.runtime.id || typeof msg.nonce !== 'string' || !HEX_NONCE_RE.test(msg.nonce)) {
+      sendResponse({ ok: false });
+      return;
+    }
+    const ok = dispatchClaimBindNonce(msg.nonce);
+    sendResponse({ ok });
+    return;
+  }
+
   if (msg?.type === 'passive_usage') {
     const tabId = sender?.tab?.id;
     const tabUrl = sender?.tab?.url || '';
-    // Ignore passive content.js echo from the tab currently driven by active fetch
     if (
       (tabId && tabId === activeSilentTabId) ||
       sender?.id !== chrome.runtime.id ||
-      !validateUsageUrl(tabUrl) ||
+      !validateCanonicalPassiveUrl(tabUrl) ||
       !msg.payload?.ready
     ) {
       sendResponse({ ok: false });
@@ -509,8 +638,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg?.type === 'popup_set_profile') {
+    const profileDir = typeof msg.profileDir === 'string' ? msg.profileDir.trim() : '';
+    if (!profileDir) {
+      sendResponse(buildPopupPayload(Boolean(nativePort), '无效的 Chrome 配置名称'));
+      return;
+    }
+    sendHostMessageWithReply({
+      type: 'set_profile_binding',
+      profileDir,
+      ts: Date.now(),
+    }).then((res) => {
+      sendResponse(res);
+    });
+    return true;
+  }
+
   if (msg?.type === 'popup_sync') {
-    // Route through native host so 60s cooldown, 180s upstream backoff, and config.targetURL stay 100% unified
     const port = connectNativeHost();
     if (!port) {
       sendResponse({
@@ -520,7 +664,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     try {
-      port.postMessage({ type: 'request_refresh', ts: Date.now() });
+      port.postMessage({ type: 'request_refresh', url: CANONICAL_USAGE_URL, ts: Date.now() });
       sendResponse({ ok: true, started: true });
     } catch (e) {
       sendResponse({ ok: false, error: translateHostError(e?.message) });

@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="GeminiUsageMenuBar"
 DISPLAY_NAME="Gemini 用量"
 BUNDLE_ID="com.esmeralda.gemini-usage-menubar"
-VERSION="4.3.1"
-BUILD_NUMBER="44"
+VERSION="4.4.0"
+BUILD_NUMBER="45"
 ARCH="$(uname -m)"
 
 case "$ARCH" in
@@ -16,6 +16,18 @@ case "$ARCH" in
     exit 1
     ;;
 esac
+
+if ! command -v swiftc >/dev/null 2>&1; then
+  echo "Error: Swift 6.0+ compiler (Xcode 16+ Command Line Tools) is required. Run: xcode-select --install" >&2
+  exit 1
+fi
+SWIFT_VER_LINE="$(swiftc --version 2>/dev/null | head -n 1 || true)"
+SWIFT_MAJOR="$(printf '%s\n' "$SWIFT_VER_LINE" | sed -nE 's/.*Swift version ([0-9]+)\..*/\1/p')"
+if [[ -z "$SWIFT_MAJOR" || "$SWIFT_MAJOR" -lt 6 ]]; then
+  echo "Error: Swift 6.0+ (Xcode 16+ Command Line Tools) is required, found: ${SWIFT_VER_LINE:-unknown}" >&2
+  echo "Hint: On macOS 14/15, upgrade Command Line Tools via Software Update or xcode-select --install." >&2
+  exit 1
+fi
 
 APP_BUNDLE="$ROOT_DIR/${APP_NAME}.app"
 CONTENTS="$APP_BUNDLE/Contents"
@@ -28,7 +40,39 @@ mkdir -p "$MACOS_DIR" "$RES_DIR" "$ROOT_DIR/.build"
 
 echo "[1/5] Generating AppIcon.icns..."
 swift "$ROOT_DIR/scripts/make-icon.swift" "$ICONSET_DIR"
-iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
+if ! iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns" 2>/dev/null; then
+  swift - "$ICONSET_DIR" "$RES_DIR/AppIcon.icns" <<'SWIFT_ICNS'
+import Foundation
+let args = CommandLine.arguments
+let dir = URL(fileURLWithPath: args[1], isDirectory: true)
+let out = URL(fileURLWithPath: args[2])
+let entries: [(String, String)] = [
+    ("icp4", "icon_16x16.png"),
+    ("ic11", "icon_16x16@2x.png"),
+    ("icp5", "icon_32x32.png"),
+    ("ic12", "icon_32x32@2x.png"),
+    ("ic07", "icon_128x128.png"),
+    ("ic13", "icon_128x128@2x.png"),
+    ("ic08", "icon_256x256.png"),
+    ("ic14", "icon_256x256@2x.png"),
+    ("ic09", "icon_512x512.png"),
+    ("ic10", "icon_512x512@2x.png"),
+]
+var body = Data()
+for (ostype, name) in entries {
+    let png = try Data(contentsOf: dir.appendingPathComponent(name))
+    var lenBE = UInt32(8 + png.count).bigEndian
+    body.append(contentsOf: ostype.utf8)
+    withUnsafeBytes(of: &lenBE) { body.append(contentsOf: $0) }
+    body.append(png)
+}
+var fileData = Data("icns".utf8)
+var totalBE = UInt32(8 + body.count).bigEndian
+withUnsafeBytes(of: &totalBE) { fileData.append(contentsOf: $0) }
+fileData.append(body)
+try fileData.write(to: out, options: .atomic)
+SWIFT_ICNS
+fi
 
 echo "[2/5] Compiling Swift 6 native NSPopover app (${ARCH})..."
 swiftc \
@@ -37,7 +81,7 @@ swiftc \
   -target "${ARCH}-apple-macosx14.0" \
   -framework AppKit \
   -framework SwiftUI \
-  "$ROOT_DIR/Sources/main.swift" \
+  "$ROOT_DIR"/Sources/*.swift \
   -o "$MACOS_DIR/$APP_NAME"
 
 echo "[3/5] Writing Info.plist (v${VERSION}, build ${BUILD_NUMBER}) & bundling chrome-bridge..."
@@ -78,7 +122,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
 </plist>
 EOF
 
-if [[ "${SKIP_REGISTER:-0}" == "1" ]]; then
+if [ "${SKIP_REGISTER:-0}" = "1" ]; then
   echo "[4/5] Skipping Chrome Native Messaging registration (SKIP_REGISTER=1)..."
 else
   echo "[4/5] Registering Chrome Native Messaging bridge..."
@@ -87,7 +131,7 @@ else
 fi
 
 SIGN_ID="${CODESIGN_IDENTITY:-}"
-if [[ -n "$SIGN_ID" ]]; then
+if [ -n "$SIGN_ID" ]; then
   echo "[5/5] Signing app bundle with identity: $SIGN_ID..."
   codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 else

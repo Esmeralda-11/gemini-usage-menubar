@@ -1,6 +1,19 @@
-// Passive sync v4: delegates directly to shared parser.js (zero code drift)
+// Passive sync + local 1-time hash-nonce profile binding (v4.4.0, zero server transmission)
 
 (function () {
+  const rawHash = String(location.hash || '');
+  const bindMatch = rawHash.match(/^#gum_bind=([0-9a-f]{16,64})$/i);
+  if (bindMatch) {
+    const nonce = bindMatch[1].toLowerCase();
+    try {
+      const p = chrome.runtime.sendMessage({ type: 'claim_bind', nonce });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {}
+    try {
+      history.replaceState(null, '', location.pathname + location.search);
+    } catch {}
+  }
+
   let attempts = 0;
   let lastSig = '';
   let stableCount = 0;
@@ -17,7 +30,8 @@
     if (res && res.ready) {
       if (!res.ok) {
         clearInterval(timer);
-        chrome.runtime.sendMessage({ type: 'passive_usage', payload: res }).catch(() => {});
+        const p = chrome.runtime.sendMessage({ type: 'passive_usage', payload: res });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
         return;
       }
       const count = Array.isArray(res.items) ? res.items.length : 0;
@@ -26,7 +40,8 @@
       lastSig = sig;
       if (count >= 2 || (attempts >= 8 && stableCount >= 2)) {
         clearInterval(timer);
-        chrome.runtime.sendMessage({ type: 'passive_usage', payload: res }).catch(() => {});
+        const p = chrome.runtime.sendMessage({ type: 'passive_usage', payload: res });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
         return;
       }
     }

@@ -1,10 +1,8 @@
 #!/usr/bin/env node
 /**
- * Real-DOM Fixture & End-to-End Automated Test Suite (T01..T15) for Gemini Usage v4.3.0.
- * Runs the exact unmodified chrome-bridge/parser.js, chrome-bridge/popup.js, and bridge/bridge-host.mjs
- * against realistic HTML DOM trees (including Angular Material <mat-sidenav-container> / <mat-drawer-container>,
- * zero-size unactivated background tabs, paused rAF opacity:0 animations, open shadowRoots,
- * pure-CSS Strategy 2 text fallback, self aria-hidden progressbars, zero-privacy diag, and E2E flows).
+ * Real-DOM Fixture & End-to-End Automated Test Suite (T01..T20) for Gemini Usage v4.4.0.
+ * Runs the exact unmodified chrome-bridge/parser.js, chrome-bridge/popup.js, chrome-bridge/content.js,
+ * and bridge/bridge-host.mjs against realistic HTML DOM trees and v4.4.0 Chrome Profile isolation flows.
  */
 
 import assert from 'node:assert/strict';
@@ -17,13 +15,47 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
+import { discoverChromeProfiles, safeProfileKey, writeChromeProfilesCache } from '../bridge/bridge-host.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 
 const PARSER_PATH = path.resolve(__dirname, '..', 'chrome-bridge', 'parser.js');
 const POPUP_PATH = path.resolve(__dirname, '..', 'chrome-bridge', 'popup.js');
+const CONTENT_PATH = path.resolve(__dirname, '..', 'chrome-bridge', 'content.js');
+const MANIFEST_PATH = path.resolve(__dirname, '..', 'chrome-bridge', 'manifest.json');
 const HOST_PATH = path.resolve(__dirname, '..', 'bridge', 'bridge-host.mjs');
 const parser = require(PARSER_PATH);
+const EXTENSION_ID = 'nnicicidikekpkldgibphoolhpaaegjg';
+
+function createSingleProfileChromeFixture(baseDir, profileDir = 'Default', displayName = '主工作配置') {
+  const chromeDir = path.join(baseDir, 'MockChrome');
+  const profPath = path.join(chromeDir, profileDir);
+  fs.mkdirSync(profPath, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(chromeDir, 'Local State'),
+    JSON.stringify({
+      profile: {
+        info_cache: {
+          [profileDir]: { name: displayName, is_ephemeral: false },
+        },
+      },
+    }),
+    { mode: 0o600 }
+  );
+  fs.writeFileSync(
+    path.join(profPath, 'Secure Preferences'),
+    JSON.stringify({
+      extensions: {
+        settings: {
+          [EXTENSION_ID]: { state: 1, disable_reasons: [] },
+        },
+      },
+    }),
+    { mode: 0o600 }
+  );
+  return chromeDir;
+}
 
 // --- Minimal Spec-Compliant DOM Engine for Real HTML Fixture Testing ---
 
@@ -434,9 +466,10 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(parser.validateUsageUrl('https://gemini.google.com/app'), null);
   assert.ok(parser.validateUsageUrl('https://gemini.google.com/u/1/usage?pli=1'));
 
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-v42-t08-'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-v44-t08-'));
+  const mockChrome = createSingleProfileChromeFixture(tmpHome, 'Default', '默认配置');
   const host = spawn(process.execPath, [HOST_PATH], {
-    env: { ...process.env, HOME: tmpHome },
+    env: { ...process.env, HOME: tmpHome, GEMINI_USAGE_CHROME_DIR: mockChrome },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const sendNative = (obj) => {
@@ -457,8 +490,10 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
       items: [{ windowKind: 'current', percent: 50, valueKind: 'used', resetText: '重置时间：15:42' }],
     });
     await sleep(200);
-    const snapExists = fs.existsSync(path.join(tmpHome, '.gemini-usage', 'snapshot.json'));
-    assert.equal(snapExists, false, 'T08 unrelated /u/2/ passive_tab must be ignored');
+    const legacySnapExists = fs.existsSync(path.join(tmpHome, '.gemini-usage', 'snapshot.json'));
+    const profileSnapExists = fs.existsSync(path.join(tmpHome, '.gemini-usage', 'snapshots', 'Default.json'));
+    assert.equal(legacySnapExists, false, 'T08 unrelated /u/2/ passive_tab must not write legacy snapshot');
+    assert.equal(profileSnapExists, false, 'T08 unrelated /u/2/ passive_tab must be ignored by Default profile snapshot');
   } finally {
     host.kill('SIGTERM');
     await sleep(150);
@@ -608,6 +643,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
 {
   const tmpBase = fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
   const tmpHome = fs.mkdtempSync(path.join(tmpBase, 'gdd-t12-'));
+  const mockChrome = createSingleProfileChromeFixture(tmpHome, 'Default', '主工作配置');
   const stateDir = path.join(tmpHome, '.gemini-usage');
   const hostsDir = path.join(stateDir, 'hosts');
   fs.mkdirSync(hostsDir, { recursive: true, mode: 0o700 });
@@ -632,7 +668,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   fs.writeFileSync(deadSock, '');
 
   const host = spawn(process.execPath, [HOST_PATH], {
-    env: { ...process.env, HOME: tmpHome },
+    env: { ...process.env, HOME: tmpHome, GEMINI_USAGE_CHROME_DIR: mockChrome },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -661,12 +697,14 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     sendNative({ type: 'hello' });
     await sleep(250);
 
-    // 1. Verify config.json on disk upgraded to schemaVersion: 4, autoRefreshMinutes: 10 backfilled, existing fields preserved & 0600 mode
+    // 1. Verify config.json on disk upgraded to schemaVersion: 5, targetURL dropped, autoRefreshMinutes: 10 backfilled & 0600 mode
     const syncedCfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    assert.equal(syncedCfg.schemaVersion, 4, 'T12 config.json schemaVersion synced to 4 on disk');
+    assert.equal(syncedCfg.schemaVersion, 5, 'T12 config.json schemaVersion synced to 5 on disk');
+    assert.equal(syncedCfg.activeProfileDir, 'Default', 'T12 activeProfileDir defaulted to Default');
     assert.equal(syncedCfg.autoRefreshMinutes, 10, 'T12 missing autoRefreshMinutes auto-upgraded to 10');
     assert.equal(syncedCfg.metricMode, 'used', 'T12 existing metricMode preserved');
     assert.equal(syncedCfg.menuBarStyle, 'sparkle_only', 'T12 existing menuBarStyle preserved');
+    assert.equal('targetURL' in syncedCfg, false, 'T12 targetURL dropped in schemaVersion 5');
     assert.equal('legacyFlag' in syncedCfg, false, 'T12 legacy config keys cleaned');
     assert.equal(fs.statSync(configPath).mode & 0o777, 0o600, 'T12 config.json mode strictly 0600');
 
@@ -693,11 +731,14 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).autoRefreshMinutes, 10, 'T12 disk repaired to 10');
     assert.equal(fs.statSync(configPath).mode & 0o777, 0o600, 'T12 repaired config.json mode strictly 0600');
 
-    // 2. Verify dead host json + orphan socket swept & active-host.json written
+    // 2. Verify dead host json + orphan socket swept & per-host host-<pid>.json written (no dead active-host.json)
     assert.equal(fs.existsSync(deadHostJson), false, 'T12 dead host-999999.json pruned');
     assert.equal(fs.existsSync(deadSock), false, 'T12 orphan bridge-999999.sock pruned');
-    const activeHostInfo = JSON.parse(fs.readFileSync(path.join(stateDir, 'active-host.json'), 'utf8'));
-    assert.equal(activeHostInfo.pid, host.pid, 'T12 active-host.json tracks active leader PID');
+    assert.equal(fs.existsSync(path.join(stateDir, 'active-host.json')), false, 'T12 dead active-host.json not written');
+    const hostMetaInfo = JSON.parse(fs.readFileSync(path.join(hostsDir, `host-${host.pid}.json`), 'utf8'));
+    assert.equal(hostMetaInfo.pid, host.pid, 'T12 host-<pid>.json tracks active host PID');
+    assert.equal(hostMetaInfo.profileDir, 'Default', 'T12 host-<pid>.json tracks bound profileDir');
+    assert.equal(hostMetaInfo.schemaVersion, 5, 'T12 host-<pid>.json schemaVersion is 5');
 
     const sockPath = path.join(stateDir, `bridge-${host.pid}.sock`);
     const socketBound = fs.existsSync(sockPath);
@@ -757,7 +798,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     }
 
     // 3. Simulate parse_timeout -> MUST use regular 60s cooldown (backoffUntilMs === 0, NOT 180s lock!)
-    const snapPath = path.join(stateDir, 'snapshot.json');
+    const snapPath = path.join(stateDir, 'snapshots', 'Default.json');
     sendNative({
       type: 'usage_result',
       ok: false,
@@ -782,10 +823,10 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     assert.equal(snapAfterParseTimeout.status, 'stale_error', 'T12 parse_timeout keeps stale_error');
     assert.equal(snapAfterParseTimeout.items.length, 2, 'T12 parse_timeout retains previous items');
     assert.equal(snapAfterParseTimeout.backoffUntilMs, 0, 'T12 parse_timeout sets zero 180s backoff');
-    assert.equal('diag' in snapAfterParseTimeout, false, 'T12/T15 diag NEVER written to snapshot.json');
-    assert.ok(!snapRawAfterTimeout.includes('rawBars'), 'T12/T15 snapshot.json excludes diag fields');
+    assert.equal('diag' in snapAfterParseTimeout, false, 'T12/T15 diag NEVER written to snapshot');
+    assert.ok(!snapRawAfterTimeout.includes('rawBars'), 'T12/T15 snapshot excludes diag fields');
     const bootLogAfterTimeout = fs.readFileSync(path.join(stateDir, 'host-boot.log'), 'utf8');
-    assert.ok(bootLogAfterTimeout.includes('v4.3.1 '), 'T12/T15 host-boot.log identifies v4.3.1');
+    assert.ok(bootLogAfterTimeout.includes('v4.4.0 '), 'T12/T15 host-boot.log identifies v4.4.0');
     assert.equal(bootLogAfterTimeout.split('\n').filter((l) => l.includes('usage_diag')).length, 1, 'T12/T15 single-line usage_diag logged');
     assert.ok(!bootLogAfterTimeout.includes('MUST_BE_STRIPPED_BY_HOST'), 'T12/T15 host strips non-schema diag fields');
     const parseCooldownDelta = snapAfterParseTimeout.cooldownUntilMs - snapAfterParseTimeout.lastAttemptAtMs;
@@ -808,7 +849,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
       errorText: '页面暂时返回「出了点问题」',
     });
     await sleep(120);
-    assert.equal(fs.statSync(snapPath).mode & 0o777, 0o600, 'T12 snapshot.json mode strictly 0600');
+    assert.equal(fs.statSync(snapPath).mode & 0o777, 0o600, 'T12 snapshots/Default.json mode strictly 0600');
     const snapAfterErr = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
     assert.equal(snapAfterErr.status, 'stale_error', 'T12 preserves stale_error on upstream failure');
     assert.equal(snapAfterErr.accountPath, '/u/0/usage', 'T12 retains redirected /u/0/usage');
@@ -974,14 +1015,17 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.ok(!rawJsonB.includes('私密抽屉对话'), 'T13B zero mat-drawer title leak');
   assert.ok(!rawJsonB.includes('并购条款'), 'T13B zero drawer text leak');
 
-  // Part C: Popup v4.2 "Silent Restraint" Error Display Policy Verification
+  // Part C: Popup v4.4 "Silent Restraint" Error Display + Chrome Profile Selector Verification
   const makeUiNode = () => ({
     textContent: '',
+    value: '',
     title: '',
     hidden: false,
     disabled: false,
+    selected: false,
     style: {},
     children: [],
+    listeners: {},
     classList: {
       _set: new Set(),
       add(...cls) { cls.forEach((c) => this._set.add(c)); },
@@ -989,13 +1033,17 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     },
     append(...nodes) { this.children.push(...nodes); },
     appendChild(node) { this.children.push(node); return node; },
-    addEventListener() {},
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
   });
   const uiMap = new Map();
-  for (const id of ['dot', 'pillText', 'tierBadge', 'quotaList', 'emptyMsg', 'callout', 'accountMeta', 'timeMeta', 'recheckBtn', 'syncBtn']) {
+  for (const id of [
+    'dot', 'pillText', 'tierBadge', 'profileRow', 'profileStaticName', 'profileSelect',
+    'quotaList', 'emptyMsg', 'callout', 'accountMeta', 'timeMeta', 'recheckBtn', 'syncBtn',
+  ]) {
     uiMap.set(id, makeUiNode());
   }
   let statusCallback = null;
+  let lastSentPopupMsg = null;
   const popupSandbox = {
     document: {
       getElementById: (id) => uiMap.get(id),
@@ -1004,7 +1052,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     chrome: {
       runtime: {
         lastError: null,
-        sendMessage: (_msg, cb) => { statusCallback = cb; },
+        sendMessage: (msg, cb) => { lastSentPopupMsg = msg; statusCallback = cb; },
       },
     },
     Date,
@@ -1024,6 +1072,10 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     { windowKind: 'current', label: '当前用量', percent: 8, valueKind: 'used', resetText: '重置时间：17:20' },
     { windowKind: 'weekly', label: '每周用量', percent: 31, valueKind: 'used', resetText: '周一 06:00 重置' },
   ];
+  const sampleProfiles = [
+    { dir: 'Default', displayName: '工作主号', extensionInstalled: true },
+    { dir: 'Profile 2', displayName: '个人副号', extensionInstalled: true },
+  ];
 
   for (const transientCode of [
     'parse_timeout',
@@ -1038,6 +1090,8 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     statusCallback({
       connected: true,
       fetchInProgress: false,
+      boundProfileDir: 'Profile 2',
+      availableProfiles: sampleProfiles,
       config: { metricMode: 'remaining', autoRefreshMinutes: 10 },
       snapshot: {
         status: 'stale_error',
@@ -1054,7 +1108,16 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     assert.equal(uiMap.get('callout').hidden, true, `T13C transient ${transientCode} MUST stay silent when items exist`);
     assert.equal(uiMap.get('timeMeta').textContent, '2 分钟前 · 本次未更新', `T13C ${transientCode} displays honest stale timestamp`);
     assert.ok(uiMap.get('timeMeta').title.includes('临时波动'), `T13C ${transientCode} exposes hover detail on timeMeta`);
+    assert.equal(uiMap.get('profileRow').hidden, false, 'T13C profile selector visible when 2+ profiles exist');
+    assert.equal(uiMap.get('profileSelect').hidden, false, 'T13C dropdown active for 2+ profiles');
+    assert.equal(uiMap.get('accountMeta').textContent, '配置：个人副号', 'T13C displays Chrome Profile name instead of /u/n');
+    assert.ok(!uiMap.get('accountMeta').title.includes('/u/'), 'T13C zero /u/n URL path display');
   }
+
+  uiMap.get('profileSelect').value = 'Default';
+  uiMap.get('profileSelect').listeners.change();
+  assert.equal(lastSentPopupMsg?.type, 'popup_set_profile', 'T13C dropdown change dispatches popup_set_profile');
+  assert.equal(lastSentPopupMsg?.profileDir, 'Default', 'T13C dropdown passes selected profileDir');
 
   for (const actionableCode of ['auth_required', 'no_browser_window', 'redirected_away', 'script_inject_failed']) {
     statusCallback({
@@ -1424,4 +1487,794 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   console.log('PASS T17: Zero unhydrated sidebar/v2-leaf leak & strict URL port/userinfo guard');
 }
 
-console.log('ALL_REAL_DOM_TESTS_PASSED (T01..T17)');
+// ============================================================================
+// T18: Chrome Local State + Secure Preferences / Preferences Discovery
+//      (GEMINI_USAGE_CHROME_DIR override, zero email/gaia_id leakage, enabled/disabled/missing)
+// ============================================================================
+{
+  assert.equal(safeProfileKey('Default'), 'Default', 'T18 safeProfileKey Default');
+  assert.equal(safeProfileKey(' Profile 2 '), 'Profile_2', 'T18 safeProfileKey spaces -> underscores');
+  assert.equal(safeProfileKey('..'), null, 'T18 rejects double dots');
+  assert.equal(safeProfileKey('Profile..2'), null, 'T18 rejects embedded ..');
+  assert.equal(safeProfileKey(['Profile', '2'].join('/')), null, 'T18 rejects forward slash');
+  assert.equal(safeProfileKey(['Profile', '2'].join('\\')), null, 'T18 rejects backslash');
+  assert.equal(safeProfileKey('Profile$2'), null, 'T18 rejects disallowed punctuation');
+
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  assert.equal(manifest.version, '4.4.0', 'T18 manifest version is 4.4.0');
+  assert.ok(manifest.permissions.includes('storage'), 'T18 manifest has storage permission');
+  assert.equal(manifest.permissions.includes('identity'), false, 'T18 manifest NEVER requests identity');
+  assert.equal(manifest.permissions.includes('identity.email'), false, 'T18 manifest NEVER requests identity.email');
+
+  const tmpChromeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gdd-t18-chrome-'));
+  const prevEnv = process.env.GEMINI_USAGE_CHROME_DIR;
+  try {
+    const secretEmail1 = ['alice.private', 'example.com'].join('@');
+    const secretEmail2 = ['bob.corp', 'example.org'].join('@');
+    const secretGaia1 = '109876543210987654321';
+    const secretGaia2 = '209876543210987654322';
+    const badKey = ['..', 'BadDir'].join('/');
+
+    for (const dir of ['Default', 'Profile 1', 'Profile 2', 'Profile 3', 'Profile 4', 'Guest Profile']) {
+      fs.mkdirSync(path.join(tmpChromeRoot, dir), { recursive: true, mode: 0o700 });
+    }
+
+    fs.writeFileSync(
+      path.join(tmpChromeRoot, 'Local State'),
+      JSON.stringify({
+        profile: {
+          info_cache: {
+            Default: {
+              name: ' 工作主配置 ',
+              gaia_name: 'Alice Name',
+              user_name: secretEmail1,
+              gaia_id: secretGaia1,
+              is_ephemeral: false,
+            },
+            'Profile 1': {
+              name: '',
+              gaia_name: ' 家庭共享号 ',
+              user_name: secretEmail2,
+              gaia_id: secretGaia2,
+              is_ephemeral: false,
+            },
+            'Profile 2': {
+              name: '   ',
+              gaia_name: '',
+              user_name: ['charlie', 'example.net'].join('@'),
+              gaia_id: '333333333333333',
+              is_ephemeral: false,
+            },
+            'Profile 3': {
+              name: '已禁用状态配置',
+              user_name: ['dave', 'example.net'].join('@'),
+              is_ephemeral: false,
+            },
+            'Profile 4': {
+              name: '未安装扩展配置',
+              user_name: ['eve', 'example.net'].join('@'),
+              is_ephemeral: false,
+            },
+            'Guest Profile': {
+              name: '访客临时配置',
+              is_ephemeral: true,
+            },
+            [badKey]: {
+              name: '非法目录键名',
+              is_ephemeral: false,
+            },
+          },
+        },
+      }),
+      { mode: 0o600 }
+    );
+
+    fs.writeFileSync(
+      path.join(tmpChromeRoot, 'Default', 'Secure Preferences'),
+      JSON.stringify({
+        extensions: { settings: { [EXTENSION_ID]: { state: 1 } } },
+      }),
+      { mode: 0o600 }
+    );
+
+    fs.writeFileSync(
+      path.join(tmpChromeRoot, 'Profile 1', 'Secure Preferences'),
+      JSON.stringify({ extensions: { settings: {} } }),
+      { mode: 0o600 }
+    );
+    fs.writeFileSync(
+      path.join(tmpChromeRoot, 'Profile 1', 'Preferences'),
+      JSON.stringify({
+        extensions: { settings: { [EXTENSION_ID]: { state: 1, disable_reasons: [] } } },
+      }),
+      { mode: 0o600 }
+    );
+
+    fs.writeFileSync(
+      path.join(tmpChromeRoot, 'Profile 2', 'Secure Preferences'),
+      JSON.stringify({
+        extensions: { settings: { [EXTENSION_ID]: { state: 0, disable_reasons: [] } } },
+      }),
+      { mode: 0o600 }
+    );
+
+    fs.writeFileSync(
+      path.join(tmpChromeRoot, 'Profile 3', 'Preferences'),
+      JSON.stringify({
+        extensions: { settings: { [EXTENSION_ID]: { state: 1, disable_reasons: [1] } } },
+      }),
+      { mode: 0o600 }
+    );
+
+    fs.writeFileSync(
+      path.join(tmpChromeRoot, 'Profile 4', 'Preferences'),
+      JSON.stringify({ extensions: { settings: { otherext: { state: 1 } } } }),
+      { mode: 0o600 }
+    );
+
+    process.env.GEMINI_USAGE_CHROME_DIR = tmpChromeRoot;
+    const discovered = discoverChromeProfiles();
+
+    assert.equal(discovered.length, 5, 'T18 discovers 5 non-ephemeral valid profiles');
+    assert.deepEqual(
+      discovered,
+      [
+        { dir: 'Default', displayName: '工作主配置', extensionInstalled: true },
+        { dir: 'Profile 1', displayName: '家庭共享号', extensionInstalled: true },
+        { dir: 'Profile 2', displayName: 'Profile 2', extensionInstalled: false },
+        { dir: 'Profile 3', displayName: '已禁用状态配置', extensionInstalled: false },
+        { dir: 'Profile 4', displayName: '未安装扩展配置', extensionInstalled: false },
+      ],
+      'T18 exact profile list, display name fallback, and enabled/disabled/missing detection'
+    );
+
+    for (const p of discovered) {
+      assert.deepEqual(Object.keys(p).sort(), ['dir', 'displayName', 'extensionInstalled'], 'T18 strict 3-field output schema');
+    }
+
+    const dumped = JSON.stringify(discovered);
+    assert.ok(!dumped.includes(secretEmail1) && !dumped.includes(secretEmail2) && !dumped.includes('@'), 'T18 ZERO email leakage');
+    assert.ok(!dumped.includes(secretGaia1) && !dumped.includes(secretGaia2), 'T18 ZERO gaia_id leakage');
+  } finally {
+    if (prevEnv === undefined) delete process.env.GEMINI_USAGE_CHROME_DIR;
+    else process.env.GEMINI_USAGE_CHROME_DIR = prevEnv;
+    fs.rmSync(tmpChromeRoot, { recursive: true, force: true });
+  }
+  console.log('PASS T18: Chrome Local State + Secure Preferences discovery (zero email/gaia_id leak + enabled/disabled/missing)');
+}
+
+// ============================================================================
+// T19: Per-Profile Snapshot Isolation (Default.json vs Profile_2.json),
+//      Single-Profile Auto-Bind, Multi-Profile Unbound Guard, and 1-Time claim_bind Nonce
+// ============================================================================
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const tmpHomeSingle = fs.mkdtempSync(path.join(os.tmpdir(), 'gdd-t19a-'));
+  const singleChrome = createSingleProfileChromeFixture(tmpHomeSingle, 'Profile 2', '独立研发配置');
+  const singleState = path.join(tmpHomeSingle, '.gemini-usage');
+  fs.mkdirSync(singleState, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(singleState, 'snapshot.json'),
+    JSON.stringify({
+      schemaVersion: 4,
+      status: 'ok',
+      updatedAtMs: NOW - 30_000,
+      lastAttemptAtMs: NOW - 30_000,
+      cooldownUntilMs: 0,
+      backoffUntilMs: 0,
+      accountPath: '/u/0/usage',
+      planTier: 'PRO',
+      items: [{ windowKind: 'current', label: '当前用量', percent: 12, valueKind: 'used', resetText: '重置时间：18:00' }],
+      summaryLines: [],
+    }),
+    { mode: 0o600 }
+  );
+
+  const hostSingle = spawn(process.execPath, [HOST_PATH], {
+    env: { ...process.env, HOME: tmpHomeSingle, GEMINI_USAGE_CHROME_DIR: singleChrome },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const outSingle = [];
+  let bufSingle = Buffer.alloc(0);
+  hostSingle.stdout.on('data', (chunk) => {
+    bufSingle = Buffer.concat([bufSingle, chunk]);
+    while (bufSingle.length >= 4) {
+      const len = bufSingle.readUInt32LE(0);
+      if (bufSingle.length < 4 + len) break;
+      outSingle.push(JSON.parse(bufSingle.subarray(4, 4 + len).toString('utf8')));
+      bufSingle = bufSingle.subarray(4 + len);
+    }
+  });
+  const sendSingle = (obj) => {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt32LE(body.length, 0);
+    hostSingle.stdin.write(Buffer.concat([hdr, body]));
+  };
+
+  try {
+    sendSingle({ type: 'hello', profileDir: null });
+    await sleep(250);
+
+    assert.ok(
+      outSingle.some((m) => m.type === 'profile_resolved' && m.profileDir === 'Profile 2'),
+      'T19A single installed profile auto-binds and emits profile_resolved'
+    );
+    const syncMsg = [...outSingle].reverse().find((m) => m.type === 'state_sync');
+    assert.ok(syncMsg, 'T19A emits state_sync');
+    assert.equal(syncMsg.boundProfileDir, 'Profile 2', 'T19A state_sync boundProfileDir === Profile 2');
+    assert.equal(syncMsg.snapshot.planTier, 'PRO', 'T19A lazy-migrated legacy snapshot.json to sole installed Profile_2.json');
+    assert.equal(fs.existsSync(path.join(singleState, 'snapshots', 'Profile_2.json')), true, 'T19A Profile_2.json created on disk');
+    assert.equal(fs.existsSync(path.join(singleState, 'snapshot.json')), false, 'T19A legacy snapshot.json unlinked after migration');
+  } finally {
+    hostSingle.kill('SIGTERM');
+    await sleep(120);
+    fs.rmSync(tmpHomeSingle, { recursive: true, force: true });
+  }
+
+  const tmpHomeMulti = fs.mkdtempSync(path.join(os.tmpdir(), 'gdd-t19b-'));
+  const multiChrome = path.join(tmpHomeMulti, 'MockChromeMulti');
+  for (const dir of ['Default', 'Profile 2']) {
+    fs.mkdirSync(path.join(multiChrome, dir), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(multiChrome, dir, 'Secure Preferences'),
+      JSON.stringify({ extensions: { settings: { [EXTENSION_ID]: { state: 1, disable_reasons: [] } } } }),
+      { mode: 0o600 }
+    );
+  }
+  fs.writeFileSync(
+    path.join(multiChrome, 'Local State'),
+    JSON.stringify({
+      profile: {
+        info_cache: {
+          Default: { name: '配置甲', user_name: ['hidden-a', 'example.com'].join('@'), is_ephemeral: false },
+          'Profile 2': { name: '配置乙', user_name: ['hidden-b', 'example.com'].join('@'), is_ephemeral: false },
+        },
+      },
+    }),
+    { mode: 0o600 }
+  );
+
+  const multiState = path.join(tmpHomeMulti, '.gemini-usage');
+  const multiSnaps = path.join(multiState, 'snapshots');
+  fs.mkdirSync(multiSnaps, { recursive: true, mode: 0o700 });
+  const defaultSnapPath = path.join(multiSnaps, 'Default.json');
+  const prof2SnapPath = path.join(multiSnaps, 'Profile_2.json');
+  fs.writeFileSync(
+    defaultSnapPath,
+    JSON.stringify({
+      schemaVersion: 5,
+      status: 'ok',
+      updatedAtMs: NOW - 10_000,
+      accountPath: '/usage',
+      planTier: 'ULTRA',
+      items: [{ windowKind: 'current', label: '当前用量', percent: 11, valueKind: 'used', resetText: '重置时间：16:00' }],
+      summaryLines: [],
+    }),
+    { mode: 0o600 }
+  );
+
+  const spawnMultiHost = () => {
+    const proc = spawn(process.execPath, [HOST_PATH], {
+      env: { ...process.env, HOME: tmpHomeMulti, GEMINI_USAGE_CHROME_DIR: multiChrome },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const msgs = [];
+    let b = Buffer.alloc(0);
+    proc.stdout.on('data', (chunk) => {
+      b = Buffer.concat([b, chunk]);
+      while (b.length >= 4) {
+        const len = b.readUInt32LE(0);
+        if (b.length < 4 + len) break;
+        msgs.push(JSON.parse(b.subarray(4, 4 + len).toString('utf8')));
+        b = b.subarray(4 + len);
+      }
+    });
+    const send = (obj) => {
+      const body = Buffer.from(JSON.stringify(obj), 'utf8');
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32LE(body.length, 0);
+      proc.stdin.write(Buffer.concat([hdr, body]));
+    };
+    return { proc, msgs, send };
+  };
+
+  const hUnbound = spawnMultiHost();
+  const hCompeting = spawnMultiHost();
+  try {
+    hUnbound.send({ type: 'hello', profileDir: null });
+    hCompeting.send({ type: 'hello', profileDir: null });
+    await sleep(250);
+
+    const unboundSync = [...hUnbound.msgs].reverse().find((m) => m.type === 'state_sync');
+    assert.equal(unboundSync.boundProfileDir, null, 'T19B multi-profile host stays unbound without stored profileDir');
+    assert.ok(!JSON.stringify(unboundSync.availableProfiles).includes('@'), 'T19B availableProfiles in state_sync has zero email');
+
+    hUnbound.send({
+      type: 'usage_result',
+      ok: true,
+      source: 'silent_tab',
+      accountPath: '/usage',
+      planTier: 'PRO',
+      items: [{ windowKind: 'current', percent: 99, valueKind: 'used', resetText: '重置时间：19:00' }],
+    });
+    await sleep(150);
+    const defaultAfterUnbound = JSON.parse(fs.readFileSync(defaultSnapPath, 'utf8'));
+    assert.equal(defaultAfterUnbound.items[0].percent, 11, 'T19B unbound host NEVER clobbers Default.json');
+    assert.equal(fs.existsSync(prof2SnapPath), false, 'T19B unbound host NEVER writes Profile_2.json');
+
+    const pendingBindPath = path.join(multiState, 'pending-bind.json');
+    const expiredToken = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    fs.writeFileSync(
+      pendingBindPath,
+      JSON.stringify({ nonce: expiredToken, profileDir: 'Profile 2', expiresAtMs: Date.now() - 5_000 }),
+      { mode: 0o600 }
+    );
+    hUnbound.send({ type: 'claim_bind', nonce: expiredToken });
+    await sleep(120);
+    assert.equal(fs.existsSync(pendingBindPath), false, 'T19B expired pending-bind.json cleaned up');
+    assert.equal(
+      hUnbound.msgs.some((m) => m.type === 'profile_resolved'),
+      false,
+      'T19B expired claim_bind rejected'
+    );
+
+    const validToken = '0123456789abcdef0123456789abcdef';
+    fs.writeFileSync(
+      pendingBindPath,
+      JSON.stringify({ nonce: validToken, profileDir: 'Profile 2', expiresAtMs: Date.now() + 60_000 }),
+      { mode: 0o600 }
+    );
+    hUnbound.send({ type: 'claim_bind', nonce: validToken.toUpperCase() });
+    await sleep(140);
+
+    assert.equal(fs.existsSync(pendingBindPath), false, 'T19B pending-bind.json atomically unlinked on claim');
+    assert.ok(
+      hUnbound.msgs.some((m) => m.type === 'profile_resolved' && m.profileDir === 'Profile 2'),
+      'T19B claim_bind resolves Profile 2'
+    );
+    const hostInfoAfterBind = JSON.parse(
+      fs.readFileSync(path.join(multiState, 'hosts', `host-${hUnbound.proc.pid}.json`), 'utf8')
+    );
+    assert.equal(hostInfoAfterBind.profileDir, 'Profile 2', 'T19B host-<pid>.json updated with bound profileDir');
+    assert.equal(hostInfoAfterBind.schemaVersion, 5, 'T19B host-<pid>.json schemaVersion is 5');
+
+    hCompeting.send({ type: 'claim_bind', nonce: validToken });
+    await sleep(120);
+    assert.equal(
+      hCompeting.msgs.some((m) => m.type === 'profile_resolved'),
+      false,
+      'T19B consumed token cannot be claimed twice'
+    );
+
+    hUnbound.send({
+      type: 'usage_result',
+      ok: true,
+      source: 'silent_tab',
+      accountPath: '/u/0/usage',
+      planTier: 'PRO',
+      items: [{ windowKind: 'current', percent: 42, valueKind: 'used', resetText: '重置时间：21:00' }],
+    });
+    await sleep(150);
+
+    assert.equal(fs.existsSync(prof2SnapPath), true, 'T19B Profile_2.json written for bound Profile 2');
+    assert.equal(fs.statSync(prof2SnapPath).mode & 0o777, 0o600, 'T19B Profile_2.json mode strictly 0600');
+    const prof2Snap = JSON.parse(fs.readFileSync(prof2SnapPath, 'utf8'));
+    const defaultSnapStill = JSON.parse(fs.readFileSync(defaultSnapPath, 'utf8'));
+    assert.equal(prof2Snap.items[0].percent, 42, 'T19B Profile_2.json stores 42%');
+    assert.equal(prof2Snap.planTier, 'PRO', 'T19B Profile_2.json stores PRO');
+    assert.equal(defaultSnapStill.items[0].percent, 11, 'T19B Default.json remains 11% with zero cross-profile contamination');
+    assert.equal(defaultSnapStill.planTier, 'ULTRA', 'T19B Default.json retains ULTRA');
+  } finally {
+    hUnbound.proc.kill('SIGTERM');
+    hCompeting.proc.kill('SIGTERM');
+    await sleep(150);
+    fs.rmSync(tmpHomeMulti, { recursive: true, force: true });
+  }
+  console.log('PASS T19: Per-profile snapshot isolation (Default.json vs Profile_2.json), single-profile auto-bind & 1-time claim_bind');
+}
+
+// ============================================================================
+// T20: Seamless v4 -> v5 config.json Migration + content.js Hash Binding Scrub
+//      + Canonical https://gemini.google.com/usage Refresh Without /u/1 Leak
+// ============================================================================
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const bindPrefix = ['#', 'gum_bind='].join('');
+  const basePath = '/u/0/usage';
+  const queryPart = '?pli=1';
+
+  const runContentScriptFixture = (initialHash) => {
+    const sentMessages = [];
+    let replacedPath = null;
+    const sandbox = {
+      location: {
+        href: 'https://gemini.google.com' + basePath + queryPart + initialHash,
+        pathname: basePath,
+        search: queryPart,
+        hash: initialHash,
+      },
+      history: {
+        replaceState(_state, _title, nextPath) {
+          replacedPath = nextPath;
+        },
+      },
+      chrome: {
+        runtime: {
+          sendMessage(msg) {
+            sentMessages.push(msg);
+            return Promise.resolve({ ok: true });
+          },
+        },
+      },
+      document: {},
+      globalThis: {},
+      Date,
+      String,
+      Array,
+      JSON,
+      setInterval: () => 1,
+      clearInterval: () => {},
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(fs.readFileSync(CONTENT_PATH, 'utf8'), sandbox);
+    return { sentMessages, replacedPath };
+  };
+
+  const validHashRun = runContentScriptFixture(bindPrefix + 'ABCDEF0123456789abcdef0123456789');
+  assert.equal(validHashRun.sentMessages.length, 1, 'T20A valid bind hash sends claim_bind immediately');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(validHashRun.sentMessages[0])),
+    { type: 'claim_bind', nonce: 'abcdef0123456789abcdef0123456789' },
+    'T20A claim_bind normalizes hex value to lowercase'
+  );
+  assert.equal(validHashRun.replacedPath, basePath + queryPart, 'T20A history.replaceState scrubs bind hash cleanly');
+
+  for (const badHash of ['', bindPrefix + 'short123', bindPrefix + 'zzzzzzzzzzzzzzzz', '#other=0123456789abcdef']) {
+    const badRun = runContentScriptFixture(badHash);
+    assert.equal(badRun.sentMessages.length, 0, 'T20A invalid hash must NOT send claim_bind');
+    assert.equal(badRun.replacedPath, null, 'T20A invalid hash leaves history untouched');
+  }
+
+  const tmpHomeV5 = fs.mkdtempSync(path.join(os.tmpdir(), 'gdd-t20b-'));
+  const soleProfileChrome = createSingleProfileChromeFixture(tmpHomeV5, 'Profile 3', '唯一已装扩展配置');
+  const stateDirV5 = path.join(tmpHomeV5, '.gemini-usage');
+  fs.mkdirSync(stateDirV5, { recursive: true, mode: 0o700 });
+  const cfgPathV5 = path.join(stateDirV5, 'config.json');
+  const legacyAltUrl = ['https://gemini.google.com', 'u', '1', 'usage'].join('/');
+  const canonicalUrl = ['https://gemini.google.com', 'usage'].join('/');
+
+  fs.writeFileSync(
+    cfgPathV5,
+    JSON.stringify({
+      schemaVersion: 4,
+      targetURL: legacyAltUrl,
+      autoRefreshMinutes: 15,
+      cooldownSec: 90,
+      metricMode: 'used',
+      menuBarStyle: 'sparkle_percent',
+    }),
+    { mode: 0o600 }
+  );
+
+  const hostV5 = spawn(process.execPath, [HOST_PATH], {
+    env: { ...process.env, HOME: tmpHomeV5, GEMINI_USAGE_CHROME_DIR: soleProfileChrome },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const outV5 = [];
+  let bufV5 = Buffer.alloc(0);
+  hostV5.stdout.on('data', (chunk) => {
+    bufV5 = Buffer.concat([bufV5, chunk]);
+    while (bufV5.length >= 4) {
+      const len = bufV5.readUInt32LE(0);
+      if (bufV5.length < 4 + len) break;
+      outV5.push(JSON.parse(bufV5.subarray(4, 4 + len).toString('utf8')));
+      bufV5 = bufV5.subarray(4 + len);
+    }
+  });
+  const sendV5 = (obj) => {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt32LE(body.length, 0);
+    hostV5.stdin.write(Buffer.concat([hdr, body]));
+  };
+
+  try {
+    sendV5({ type: 'hello', profileDir: null });
+    await sleep(250);
+
+    const migratedCfg = JSON.parse(fs.readFileSync(cfgPathV5, 'utf8'));
+    assert.deepEqual(
+      migratedCfg,
+      {
+        schemaVersion: 5,
+        activeProfileDir: 'Profile 3',
+        autoRefreshMinutes: 15,
+        cooldownSec: 90,
+        metricMode: 'used',
+        menuBarStyle: 'sparkle_percent',
+      },
+      'T20B v4 config seamlessly migrated to schemaVersion 5, preserving settings, dropping targetURL, defaulting activeProfileDir to sole installed profile'
+    );
+
+    const sockPathV5 = path.join(stateDirV5, `bridge-${hostV5.pid}.sock`);
+    if (fs.existsSync(sockPathV5)) {
+      const badUrlReply = await sendSocketCmd(sockPathV5, {
+        cmd: 'refresh',
+        url: legacyAltUrl,
+      });
+      assert.equal(badUrlReply.status, 'invalid_url', 'T20B rejects legacy non-canonical refresh URL');
+      assert.equal(outV5.filter((m) => m.type === 'fetch_usage').length, 0, 'T20B zero fetch_usage dispatched for non-canonical URL');
+
+      const okRefreshPromise = sendSocketCmd(sockPathV5, { cmd: 'refresh' });
+      await sleep(100);
+      const fetchMsgs = outV5.filter((m) => m.type === 'fetch_usage');
+      assert.equal(fetchMsgs.length, 1, 'T20B refresh dispatches fetch_usage');
+      assert.equal(fetchMsgs[0].url, canonicalUrl, 'T20B fetch_usage URL is ALWAYS canonical /usage');
+
+      sendV5({
+        type: 'usage_result',
+        ok: true,
+        source: 'silent_tab',
+        accountPath: '/usage',
+        planTier: 'ULTRA',
+        items: [{ windowKind: 'current', percent: 7, valueKind: 'used', resetText: '重置时间：22:00' }],
+      });
+      const okReply = await okRefreshPromise;
+      assert.equal(okReply.status, 'ok', 'T20B canonical refresh completes cleanly');
+      assert.equal(okReply.snapshot.accountPath, '/usage', 'T20B snapshot records canonical /usage');
+    } else {
+      sendV5({ type: 'request_refresh', url: legacyAltUrl });
+      await sleep(100);
+      assert.equal(outV5.filter((m) => m.type === 'fetch_usage').length, 0, 'T20B rejects non-canonical URL on request_refresh');
+
+      sendV5({ type: 'request_refresh' });
+      await sleep(100);
+      const fetchMsgs = outV5.filter((m) => m.type === 'fetch_usage');
+      assert.equal(fetchMsgs.length, 1, 'T20B dispatches canonical fetch_usage');
+      assert.equal(fetchMsgs[0].url, canonicalUrl, 'T20B canonical /usage URL');
+    }
+  } finally {
+    hostV5.kill('SIGTERM');
+    await sleep(150);
+    fs.rmSync(tmpHomeV5, { recursive: true, force: true });
+  }
+  console.log('PASS T20: v4 -> v5 config migration + content.js bind hash scrub + canonical /usage refresh without /u/1 leak');
+}
+
+// ============================================================================
+// T21: macOS App Data Protection fallback (unreadable Local State ->
+//      chrome-profiles-cache.json & single-host auto-bind without null deadlock)
+// ============================================================================
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const tmpHomeT21 = fs.mkdtempSync(path.join(os.tmpdir(), 'gum-t21-'));
+  const stateDirT21 = path.join(tmpHomeT21, '.gemini-usage');
+  fs.mkdirSync(stateDirT21, { recursive: true, mode: 0o700 });
+  const missingChromeDir = path.join(tmpHomeT21, 'NoSuchChromeDir');
+  const cachePathT21 = path.join(stateDirT21, 'chrome-profiles-cache.json');
+
+  const wrote = writeChromeProfilesCache(
+    [
+      { dir: 'Default', displayName: '用户1', extensionInstalled: true },
+      { dir: 'Profile 2', displayName: '工作', extensionInstalled: false },
+    ],
+    cachePathT21
+  );
+  assert.equal(wrote, true, 'T21 writes sanitized chrome-profiles-cache.json');
+
+  const fromCache = discoverChromeProfiles(missingChromeDir, { cachePath: cachePathT21 });
+  assert.equal(fromCache.length, 2, 'T21 falls back cleanly to cache when Local State is inaccessible');
+  assert.equal(fromCache[0].dir, 'Default');
+  assert.equal(fromCache[0].displayName, '用户1');
+  assert.equal(fromCache[0].extensionInstalled, true);
+
+  // Spawn host with unreadable Local State (and NO cache) -> single running host must STILL auto-bind Default instead of deadlocking at null
+  const tmpHomeNoCache = fs.mkdtempSync(path.join(os.tmpdir(), 'gum-t21b-'));
+  const hostT21 = spawn(process.execPath, [HOST_PATH], {
+    env: { ...process.env, HOME: tmpHomeNoCache, GEMINI_USAGE_CHROME_DIR: path.join(tmpHomeNoCache, 'BlockedChrome') },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const outT21 = [];
+  let bufT21 = Buffer.alloc(0);
+  hostT21.stdout.on('data', (chunk) => {
+    bufT21 = Buffer.concat([bufT21, chunk]);
+    while (bufT21.length >= 4) {
+      const len = bufT21.readUInt32LE(0);
+      if (bufT21.length < 4 + len) break;
+      outT21.push(JSON.parse(bufT21.subarray(4, 4 + len).toString('utf8')));
+      bufT21 = bufT21.subarray(4 + len);
+    }
+  });
+  const sendT21 = (obj) => {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt32LE(body.length, 0);
+    hostT21.stdin.write(Buffer.concat([hdr, body]));
+  };
+  try {
+    sendT21({ type: 'hello', profileDir: null });
+    await sleep(250);
+    const pong = outT21.find((m) => m.type === 'pong');
+    assert.ok(pong, 'T21B received pong');
+    assert.equal(pong.boundProfileDir, 'Default', 'T21B single host under blocked Local State auto-binds Default instead of null deadlock');
+
+    // Second live host MUST NEVER hijack "Default" while hostT21 already owns "Default"
+    const hostT21Second = spawn(process.execPath, [HOST_PATH], {
+      env: { ...process.env, HOME: tmpHomeNoCache, GEMINI_USAGE_CHROME_DIR: path.join(tmpHomeNoCache, 'BlockedChrome') },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const outT21Second = [];
+    let buf2 = Buffer.alloc(0);
+    hostT21Second.stdout.on('data', (chunk) => {
+      buf2 = Buffer.concat([buf2, chunk]);
+      while (buf2.length >= 4) {
+        const len = buf2.readUInt32LE(0);
+        if (buf2.length < 4 + len) break;
+        outT21Second.push(JSON.parse(buf2.subarray(4, 4 + len).toString('utf8')));
+        buf2 = buf2.subarray(4 + len);
+      }
+    });
+    const send2 = (obj) => {
+      const body = Buffer.from(JSON.stringify(obj), 'utf8');
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32LE(body.length, 0);
+      hostT21Second.stdin.write(Buffer.concat([hdr, body]));
+    };
+    try {
+      send2({ type: 'hello', profileDir: 'Default' });
+      await sleep(250);
+      const pong2 = outT21Second.find((m) => m.type === 'pong');
+      assert.ok(pong2, 'T21C second host received pong');
+      assert.equal(pong2.boundProfileDir, null, 'T21C second live host MUST NOT hijack Default already owned by first live host');
+    } finally {
+      hostT21Second.kill('SIGTERM');
+      await sleep(120);
+    }
+  } finally {
+    hostT21.kill('SIGTERM');
+    await sleep(150);
+    fs.rmSync(tmpHomeT21, { recursive: true, force: true });
+    fs.rmSync(tmpHomeNoCache, { recursive: true, force: true });
+  }
+  console.log('PASS T21: macOS App Data Protection cache fallback & single-host auto-bind zero-deadlock');
+}
+
+// ============================================================================
+// T22: First-principles hardening — Chrome is_using_default_name priority,
+//      customProfiles binding under blocked Local State, per-profile refresh lock,
+//      and exclusive set_profile_binding guard
+// ============================================================================
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const tmpHomeT22 = fs.mkdtempSync(path.join(os.tmpdir(), 'gum-t22-'));
+  const chromeT22 = path.join(tmpHomeT22, 'Chrome');
+  fs.mkdirSync(chromeT22, { recursive: true });
+  fs.writeFileSync(
+    path.join(chromeT22, 'Local State'),
+    JSON.stringify({
+      profile: {
+        info_cache: {
+          Default: {
+            name: '用户1',
+            gaia_name: 'Primary User',
+            is_using_default_name: true,
+            is_ephemeral: false,
+          },
+          'Profile 2': {
+            name: 'alice@example.com',
+            gaia_name: 'Secondary User',
+            is_using_default_name: false,
+            is_ephemeral: false,
+          },
+          'Profile 3': {
+            name: '工作账号',
+            gaia_name: 'Ignored Name',
+            is_using_default_name: false,
+            is_ephemeral: false,
+          },
+        },
+      },
+    })
+  );
+
+  const profs = discoverChromeProfiles(chromeT22, { includeConfigCustom: false });
+  assert.equal(profs.find((p) => p.dir === 'Default')?.displayName, 'Primary User', 'T22A is_using_default_name=true prefers gaia_name over placeholder 用户1');
+  assert.equal(profs.find((p) => p.dir === 'Profile 2')?.displayName, 'Secondary User', 'T22A strips email from name and falls back to clean gaia_name');
+  assert.equal(profs.find((p) => p.dir === 'Profile 3')?.displayName, '工作账号', 'T22A preserves explicit custom profile name');
+
+  // T22B: customProfiles binding under blocked Local State + set_profile_binding exclusive guard + per-profile refresh lock
+  const stateDirT22 = path.join(tmpHomeT22, '.gemini-usage');
+  fs.mkdirSync(stateDirT22, { recursive: true, mode: 0o700 });
+  writeChromeProfilesCache(
+    [{ dir: 'Default', displayName: 'Primary User', extensionInstalled: true }],
+    path.join(stateDirT22, 'chrome-profiles-cache.json')
+  );
+  fs.writeFileSync(
+    path.join(stateDirT22, 'config.json'),
+    JSON.stringify({
+      schemaVersion: 5,
+      activeProfileDir: 'Default',
+      autoRefreshMinutes: 10,
+      cooldownSec: 60,
+      metricMode: 'remaining',
+      menuBarStyle: 'sparkle_only',
+      customProfiles: [{ dir: 'Profile 9', displayName: '手动新增账号' }],
+    }),
+    { mode: 0o600 }
+  );
+
+  const spawnT22Host = () => {
+    const proc = spawn(process.execPath, [HOST_PATH], {
+      env: { ...process.env, HOME: tmpHomeT22, GEMINI_USAGE_CHROME_DIR: path.join(tmpHomeT22, 'BlockedChrome') },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const msgs = [];
+    let buf = Buffer.alloc(0);
+    proc.stdout.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32LE(0);
+        if (buf.length < 4 + len) break;
+        msgs.push(JSON.parse(buf.subarray(4, 4 + len).toString('utf8')));
+        buf = buf.subarray(4 + len);
+      }
+    });
+    const send = (obj) => {
+      const body = Buffer.from(JSON.stringify(obj), 'utf8');
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32LE(body.length, 0);
+      proc.stdin.write(Buffer.concat([hdr, body]));
+    };
+    return { proc, msgs, send };
+  };
+
+  const h1 = spawnT22Host();
+  await sleep(180);
+  h1.send({ type: 'hello', profileDir: 'Default', reqId: 1 });
+  await sleep(180);
+
+  const h2 = spawnT22Host();
+  await sleep(180);
+  try {
+    // 1. h2 trying to set_profile_binding to already-claimed Default must be rejected with conflictError
+    h2.send({ type: 'set_profile_binding', profileDir: 'Default', reqId: 2 });
+    await sleep(180);
+    const conflictReply = h2.msgs.find((m) => m.reqId === 2 && m.type === 'state_sync');
+    assert.ok(conflictReply?.conflictError, 'T22B set_profile_binding rejects profile already owned by another live host');
+
+    // 2. h2 claiming pending-bind for manually added custom profile "Profile 9" succeeds even though cache only had Default
+    const tok = 'abcdef0123456789abcdef0123456789';
+    fs.writeFileSync(
+      path.join(stateDirT22, 'pending-bind.json'),
+      JSON.stringify({ nonce: tok, profileDir: 'Profile 9', expiresAtMs: Date.now() + 60_000 }),
+      { mode: 0o600 }
+    );
+    h2.send({ type: 'claim_bind', nonce: tok });
+    await sleep(180);
+    assert.ok(
+      h2.msgs.some((m) => m.type === 'profile_resolved' && m.profileDir === 'Profile 9'),
+      'T22B claim_bind succeeds for customProfiles entry Profile 9'
+    );
+
+    // 3. Per-profile refresh lock: h1 refreshing Default MUST NOT block h2 refreshing Profile 9!
+    h1.send({ type: 'request_refresh' });
+    await sleep(100);
+    h2.send({ type: 'request_refresh' });
+    await sleep(120);
+    assert.equal(h1.msgs.filter((m) => m.type === 'fetch_usage').length, 1, 'T22B Default host started refresh');
+    assert.equal(h2.msgs.filter((m) => m.type === 'fetch_usage').length, 1, 'T22B Profile 9 host refreshed concurrently without cross-profile lock blocking');
+    assert.equal(fs.existsSync(path.join(stateDirT22, 'refresh-Default.lock')), true, 'T22B per-profile refresh-Default.lock created');
+    assert.equal(fs.existsSync(path.join(stateDirT22, 'refresh-Profile_9.lock')), true, 'T22B per-profile refresh-Profile_9.lock created');
+    assert.equal(fs.existsSync(path.join(stateDirT22, 'active-host.json')), false, 'T22B dead active-host.json no longer written');
+  } finally {
+    h1.proc.kill('SIGTERM');
+    h2.proc.kill('SIGTERM');
+    await sleep(150);
+    fs.rmSync(tmpHomeT22, { recursive: true, force: true });
+  }
+  console.log('PASS T22: is_using_default_name priority + email firewall + customProfiles bind + per-profile refresh lock + exclusive set_profile_binding');
+}
+
+console.log('ALL_REAL_DOM_TESTS_PASSED (T01..T22)');

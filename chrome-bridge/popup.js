@@ -1,6 +1,9 @@
 const dot = document.getElementById('dot');
 const pillText = document.getElementById('pillText');
 const tierBadge = document.getElementById('tierBadge');
+const profileRow = document.getElementById('profileRow');
+const profileStaticName = document.getElementById('profileStaticName');
+const profileSelect = document.getElementById('profileSelect');
 const quotaList = document.getElementById('quotaList');
 const emptyMsg = document.getElementById('emptyMsg');
 const callout = document.getElementById('callout');
@@ -17,7 +20,9 @@ const USER_INTERVENTION_ERRORS = new Set([
   'auth_required',
   'no_browser_window',
   'redirected_away',
+  'non_canonical_account_path',
   'script_inject_failed',
+  'unbound_profile',
   'invalid_url',
 ]);
 
@@ -35,23 +40,85 @@ const TRANSIENT_SILENT_ERRORS = new Set([
 ]);
 
 const MINIMAL_INTERVENTION_HINTS = {
-  auth_required: '请先在当前浏览器登录 Google 账号',
-  no_browser_window: '请先打开一个 Chrome 窗口后再同步',
-  redirected_away: '目标账号未进入用量页，请确认账号可用',
+  auth_required: '请先在当前 Chrome 配置登录 Google 账号',
+  no_browser_window: '请先打开当前 Chrome 配置窗口后再同步',
+  redirected_away: '当前配置主账号未进入用量页，请确认账号可用',
+  non_canonical_account_path: '请确认当前 Chrome 配置主账号已开通额度页',
   script_inject_failed: '请检查扩展对 gemini.google.com 的站点权限',
-  invalid_url: '目标用量页地址无效，请检查本地配置',
+  unbound_profile: '请先在上方选择当前窗口对应的 Chrome 配置',
+  invalid_url: '用量页地址异常，请通过菜单栏刷新重试',
 };
 
-function formatAccountLabel(accountPath, config) {
-  if (!accountPath) {
-    return config?.autoRefreshMinutes === 0 ? '仅手动触发 · 只读同步' : '静默只读同步 · 零凭证导出';
+function resolveProfileDisplayName(boundDir, availableProfiles) {
+  if (!boundDir) return '';
+  const list = Array.isArray(availableProfiles) ? availableProfiles : [];
+  const matched = list.find((p) => p && p.dir === boundDir);
+  if (matched && typeof matched.displayName === 'string' && matched.displayName.trim()) {
+    return matched.displayName.trim();
   }
-  const m = String(accountPath).match(/^\/u\/(\d+)\/usage$/);
-  if (m) {
-    return m[1] === '0' ? '当前浏览器默认账号' : `当前浏览器账号 ${m[1]}`;
+  return boundDir;
+}
+
+function formatProfileMetaLabel(boundDir, availableProfiles, config) {
+  const displayName = resolveProfileDisplayName(boundDir, availableProfiles);
+  if (displayName) {
+    return `配置：${displayName}`;
   }
-  if (accountPath === '/usage') return '当前浏览器默认账号';
-  return '已同步浏览器账号';
+  return config?.autoRefreshMinutes === 0 ? '仅手动触发 · 零后台轮询' : '关窗零轮询 · 按需静默同步';
+}
+
+function renderProfileBindingBar(connected, boundDir, availableProfiles, busy) {
+  if (!profileRow || !profileSelect || !profileStaticName) return;
+  if (!connected) {
+    profileRow.hidden = true;
+    return;
+  }
+
+  const list = (Array.isArray(availableProfiles) ? availableProfiles : []).filter(
+    (p) => p && typeof p.dir === 'string' && p.dir.trim()
+  );
+
+  if (list.length >= 2) {
+    profileRow.hidden = false;
+    profileStaticName.hidden = true;
+    profileSelect.hidden = false;
+    profileSelect.disabled = Boolean(busy);
+    profileSelect.textContent = '';
+
+    if (!boundDir) {
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = '请选择当前窗口所属配置…';
+      placeholder.selected = true;
+      placeholder.disabled = true;
+      profileSelect.appendChild(placeholder);
+    }
+
+    for (const p of list) {
+      const opt = document.createElement('option');
+      opt.value = p.dir;
+      const name = (typeof p.displayName === 'string' && p.displayName.trim()) ? p.displayName.trim() : p.dir;
+      opt.textContent = name === p.dir ? name : `${name} (${p.dir})`;
+      if (boundDir && p.dir === boundDir) {
+        opt.selected = true;
+      }
+      profileSelect.appendChild(opt);
+    }
+    if (boundDir) {
+      profileSelect.value = boundDir;
+    }
+    return;
+  }
+
+  const singleName = resolveProfileDisplayName(boundDir, list) || (list[0]?.displayName || list[0]?.dir || '');
+  if (singleName) {
+    profileRow.hidden = false;
+    profileSelect.hidden = true;
+    profileStaticName.hidden = false;
+    profileStaticName.textContent = singleName;
+  } else {
+    profileRow.hidden = true;
+  }
 }
 
 function formatRelativeAge(updatedAtMs, avoidJustUpdated = false) {
@@ -138,9 +205,9 @@ function stopTimers() {
   }
 }
 
-function bindSyncButtonLock(lockUntilMs, connected, busy) {
+function bindSyncButtonLock(lockUntilMs, connected, busy, canSync) {
   stopTimers();
-  if (!connected) {
+  if (!connected || !canSync) {
     syncBtn.disabled = true;
     syncBtn.textContent = '立即同步';
     return;
@@ -175,7 +242,13 @@ function renderState(res) {
   const busy = Boolean(res?.fetchInProgress);
   const snap = res?.snapshot || null;
   const cfg = res?.config || null;
+  const boundDir = typeof res?.boundProfileDir === 'string' && res.boundProfileDir.trim()
+    ? res.boundProfileDir.trim()
+    : null;
+  const availableProfiles = Array.isArray(res?.availableProfiles) ? res.availableProfiles : [];
   const metricMode = cfg?.metricMode === 'used' ? 'used' : 'remaining';
+
+  renderProfileBindingBar(connected, boundDir, availableProfiles, busy);
 
   if (!connected) {
     dot.classList.add('err');
@@ -186,17 +259,22 @@ function renderState(res) {
     emptyMsg.textContent = res?.error || '尚未连通本地菜单栏桥接，请点击「检测连接」。';
     callout.hidden = true;
     callout.textContent = '';
-    accountMeta.textContent = '静默只读同步 · 零凭证导出';
+    accountMeta.textContent = '关窗零轮询 · 零凭证导出';
     accountMeta.title = '';
     timeMeta.textContent = '';
     timeMeta.title = '';
-    bindSyncButtonLock(0, false, false);
+    bindSyncButtonLock(0, false, false, false);
     return;
   }
+
+  const needsMultiProfileBind = !boundDir && availableProfiles.length >= 2;
 
   if (busy) {
     dot.classList.add('busy');
     pillText.textContent = '同步中';
+  } else if (needsMultiProfileBind) {
+    dot.classList.add('err');
+    pillText.textContent = '待绑定';
   } else {
     dot.classList.add('ok');
     pillText.textContent = '已连通';
@@ -218,9 +296,13 @@ function renderState(res) {
   } else {
     quotaList.hidden = true;
     emptyMsg.hidden = false;
-    emptyMsg.textContent = busy
-      ? '正在静默读取当前浏览器额度…'
-      : '本地菜单栏桥接已就绪，点击「立即同步」获取最新额度。';
+    if (needsMultiProfileBind) {
+      emptyMsg.textContent = '检测到多个 Chrome 配置，请在上方一键选择当前窗口对应的配置。';
+    } else {
+      emptyMsg.textContent = busy
+        ? '正在静默读取当前 Chrome 配置额度…'
+        : '本地菜单栏桥接已就绪，点击「立即同步」获取最新额度。';
+    }
   }
 
   const hasErrorState = Boolean(
@@ -232,15 +314,15 @@ function renderState(res) {
     hasHistoricalQuota && hasErrorState && (!needsUserIntervention || TRANSIENT_SILENT_ERRORS.has(errCode));
 
   if (hasErrorState && !isSilentTransient) {
-    callout.textContent = MINIMAL_INTERVENTION_HINTS[errCode] || snap.errorText || '请检查浏览器登录状态后重试';
+    callout.textContent = MINIMAL_INTERVENTION_HINTS[errCode] || snap.errorText || '请检查当前 Chrome 配置登录状态后重试';
     callout.hidden = false;
   } else {
     callout.hidden = true;
     callout.textContent = '';
   }
 
-  accountMeta.textContent = formatAccountLabel(snap?.accountPath, cfg);
-  accountMeta.title = snap?.accountPath ? `页面路径：${snap.accountPath}` : '';
+  accountMeta.textContent = formatProfileMetaLabel(boundDir, availableProfiles, cfg);
+  accountMeta.title = boundDir ? `Chrome 配置目录：${boundDir}` : '';
 
   const relativeAge = formatRelativeAge(snap?.updatedAtMs, isSilentTransient);
   timeMeta.textContent = isSilentTransient
@@ -256,7 +338,7 @@ function renderState(res) {
   }
 
   const lockUntilMs = Math.max(snap?.cooldownUntilMs || 0, snap?.backoffUntilMs || 0);
-  bindSyncButtonLock(lockUntilMs, true, busy);
+  bindSyncButtonLock(lockUntilMs, true, busy, !needsMultiProfileBind);
 }
 
 function queryHost(type) {
@@ -284,6 +366,22 @@ function watchActiveSync() {
       }
     });
   }, 600);
+}
+
+if (profileSelect) {
+  profileSelect.addEventListener('change', () => {
+    const nextDir = String(profileSelect.value || '').trim();
+    if (!nextDir) return;
+    profileSelect.disabled = true;
+    chrome.runtime.sendMessage({ type: 'popup_set_profile', profileDir: nextDir }, (res) => {
+      profileSelect.disabled = false;
+      if (chrome.runtime.lastError) {
+        renderState({ connected: false, error: '切换 Chrome 配置失败，请重试' });
+        return;
+      }
+      renderState(res);
+    });
+  });
 }
 
 recheckBtn.addEventListener('click', () => {
