@@ -1,4 +1,4 @@
-// Gemini Usage MenuBar v5.0.0 — Real-DOM Parser & Extension Contract Tests (T01..T17)
+// Gemini Usage MenuBar v5.1.0 — Real-DOM Parser, Privacy Firewall & Extension Contract Tests (T01..T17)
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -16,19 +16,63 @@ const CONTENT_PATH = path.resolve(__dirname, '..', 'chrome-bridge', 'content.js'
 const MANIFEST_PATH = path.resolve(__dirname, '..', 'chrome-bridge', 'manifest.json');
 const parser = require(PARSER_PATH);
 
-const NodeConst = { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_FRAGMENT_NODE: 11, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4 };
-const NodeFilterConst = { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
+const NodeConst = {
+  ELEMENT_NODE: 1,
+  TEXT_NODE: 3,
+  DOCUMENT_FRAGMENT_NODE: 11,
+  DOCUMENT_POSITION_PRECEDING: 2,
+  DOCUMENT_POSITION_FOLLOWING: 4,
+};
+
+const NodeFilterConst = {
+  SHOW_ELEMENT: 1,
+  SHOW_TEXT: 4,
+  FILTER_ACCEPT: 1,
+  FILTER_REJECT: 2,
+  FILTER_SKIP: 3,
+};
 
 class MiniNode {
-  constructor(nodeType) { this.nodeType = nodeType; this.parentElement = null; this.parentNode = null; this.childNodes = []; this._docOrder = 0; }
-  getRootNode() { let cur = this; while (cur.parentNode) cur = cur.parentNode; return cur; }
-  contains(other) { for (let cur = other; cur; cur = cur.parentElement) if (cur === this) return true; return false; }
-  compareDocumentPosition(other) { return other === this ? 0 : (other._docOrder < this._docOrder ? NodeConst.DOCUMENT_POSITION_PRECEDING : NodeConst.DOCUMENT_POSITION_FOLLOWING); }
+  constructor(nodeType) {
+    this.nodeType = nodeType;
+    this.parentElement = null;
+    this.parentNode = null;
+    this.childNodes = [];
+    this._docOrder = 0;
+  }
+
+  getRootNode() {
+    let cur = this;
+    while (cur.parentNode) {
+      cur = cur.parentNode;
+    }
+    return cur;
+  }
+
+  contains(other) {
+    for (let cur = other; cur; cur = cur.parentElement) {
+      if (cur === this) return true;
+    }
+    return false;
+  }
+
+  compareDocumentPosition(other) {
+    if (other === this) return 0;
+    return other._docOrder < this._docOrder
+      ? NodeConst.DOCUMENT_POSITION_PRECEDING
+      : NodeConst.DOCUMENT_POSITION_FOLLOWING;
+  }
 }
 
 class MiniText extends MiniNode {
-  constructor(val) { super(NodeConst.TEXT_NODE); this.nodeValue = String(val); }
-  get textContent() { return this.nodeValue; }
+  constructor(val) {
+    super(NodeConst.TEXT_NODE);
+    this.nodeValue = String(val);
+  }
+
+  get textContent() {
+    return this.nodeValue;
+  }
 }
 
 class MiniShadowRoot extends MiniNode {
@@ -37,7 +81,8 @@ class MiniShadowRoot extends MiniNode {
     this.host = host;
     for (const c of children) {
       const node = typeof c === 'string' ? new MiniText(c) : c;
-      node.parentNode = this; node.parentElement = null;
+      node.parentNode = this;
+      node.parentElement = null;
       this.childNodes.push(node);
     }
   }
@@ -47,33 +92,81 @@ class MiniElement extends MiniNode {
   constructor(tagName, attrs = {}, children = []) {
     super(NodeConst.ELEMENT_NODE);
     this.tagName = tagName.toUpperCase();
-    this.attrs = {}; this.style = {}; this.hidden = false; this.inert = false; this.shadowRoot = null; this._rect = null;
+    this.attrs = {};
+    this.style = {};
+    this.hidden = false;
+    this.inert = false;
+    this.shadowRoot = null;
+    this._rect = null;
+
     for (const [k, v] of Object.entries(attrs)) {
-      if (k === 'hidden') this.hidden = Boolean(v);
-      else if (k === 'inert') this.inert = Boolean(v);
-      else if (k === 'open') { if (v) this.attrs.open = ''; this.open = Boolean(v); }
-      else if (k === 'style' && typeof v === 'object') this.style = v;
-      else if (k === '_rect' && typeof v === 'object') this._rect = v;
-      else if (k === '_shadow' && Array.isArray(v)) this.shadowRoot = new MiniShadowRoot(this, v);
-      else this.attrs[k.toLowerCase()] = String(v);
+      if (k === 'hidden') {
+        this.hidden = Boolean(v);
+      } else if (k === 'inert') {
+        this.inert = Boolean(v);
+      } else if (k === 'open') {
+        if (v) this.attrs.open = '';
+        this.open = Boolean(v);
+      } else if (k === 'style' && typeof v === 'object') {
+        this.style = v;
+      } else if (k === '_rect' && typeof v === 'object') {
+        this._rect = v;
+      } else if (k === '_shadow' && Array.isArray(v)) {
+        this.shadowRoot = new MiniShadowRoot(this, v);
+      } else {
+        this.attrs[k.toLowerCase()] = String(v);
+      }
     }
+
     this.className = this.attrs.class || '';
-    for (const c of children) this.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+    for (const c of children) {
+      this.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+    }
   }
-  appendChild(child) { child.parentElement = this; child.parentNode = this; this.childNodes.push(child); return child; }
-  getBoundingClientRect() { return this._rect || { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; }
-  getAttribute(name) { const k = name.toLowerCase(); return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
-  get textContent() { return this.childNodes.map((c) => c.textContent).join(' '); }
+
+  appendChild(child) {
+    child.parentElement = this;
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  getBoundingClientRect() {
+    return this._rect || { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+  }
+
+  getAttribute(name) {
+    const k = name.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+  }
+
+  get textContent() {
+    return this.childNodes.map((c) => c.textContent).join(' ');
+  }
+
   get innerText() {
-    if (this.hidden || (this.style && (this.style.display === 'none' || this.style.visibility === 'hidden'))) return '';
-    return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.innerText)).filter((s) => s && s.trim()).join('\n');
+    if (
+      this.hidden ||
+      (this.style && (this.style.display === 'none' || this.style.visibility === 'hidden'))
+    ) {
+      return '';
+    }
+    return this.childNodes
+      .map((c) => (c.nodeType === 3 ? c.nodeValue : c.innerText))
+      .filter((s) => s && s.trim())
+      .join('\n');
   }
+
   matches(selectorList) {
     return selectorList.split(',').some((raw) => {
       const sel = raw.trim();
       if (!sel) return false;
-      if (sel === 'dialog:not([open])') return this.tagName === 'DIALOG' && !this.open && this.getAttribute('open') === null;
-      if (sel.startsWith('.')) return this.className.split(/\s+/).includes(sel.slice(1));
+      if (sel === 'dialog:not([open])') {
+        return this.tagName === 'DIALOG' && !this.open && this.getAttribute('open') === null;
+      }
+      if (sel.startsWith('.')) {
+        return this.className.split(/\s+/).includes(sel.slice(1));
+      }
       const attrMatch = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
       if (attrMatch) {
         const [, attr, val] = attrMatch;
@@ -85,25 +178,49 @@ class MiniElement extends MiniNode {
       return this.tagName.toLowerCase() === sel.toLowerCase();
     });
   }
+
   querySelectorAll(sel) {
     const out = [];
-    const walk = (n) => { for (const c of n.childNodes) if (c.nodeType === 1) { if (c.matches(sel)) out.push(c); walk(c); } };
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === 1) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      }
+    };
     walk(this);
     return out;
   }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] || null;
+  }
 }
 
 function makeDoc(bodyChildren, docOpts = {}) {
-  const body = new MiniElement('body', { _rect: docOpts.bodyRect || { width: 1280, height: 800 } }, bodyChildren);
+  const body = new MiniElement(
+    'body',
+    { _rect: docOpts.bodyRect || { width: 1280, height: 800 } },
+    bodyChildren,
+  );
   const documentElement = new MiniElement('html', {}, [body]);
   let seq = 0;
-  const numberTree = (n) => { n._docOrder = ++seq; if (n.shadowRoot) numberTree(n.shadowRoot); for (const c of n.childNodes) numberTree(c); };
+  const numberTree = (n) => {
+    n._docOrder = ++seq;
+    if (n.shadowRoot) numberTree(n.shadowRoot);
+    for (const c of n.childNodes) numberTree(c);
+  };
   numberTree(documentElement);
+
   return {
     body,
     documentElement,
-    defaultView: { Node: NodeConst, NodeFilter: NodeFilterConst, getComputedStyle: (el) => el.style || {} },
+    defaultView: {
+      Node: NodeConst,
+      NodeFilter: NodeFilterConst,
+      getComputedStyle: (el) => el.style || {},
+    },
     hidden: Boolean(docOpts.hidden),
     visibilityState: docOpts.visibilityState || (docOpts.hidden ? 'hidden' : 'visible'),
     querySelector: (s) => documentElement.querySelector(s),
@@ -117,6 +234,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
 
 // T01: Standard 2-card Angular DOM without <main>, with <bard-sidenav> & <mat-icon>info</mat-icon>
 {
+  assert.equal(typeof parser.normalizeUsageItems, 'undefined', 'Normalization moved to Swift single source of truth');
   const doc = makeDoc([
     el('bard-sidenav', {}, [el('div', {}, ['发起新对话', '库', '已安排', '示例历史对话'])]),
     el('div', {}, [
@@ -146,10 +264,11 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(res.planTier, 'ULTRA', 'T01 planTier');
   assert.equal(res.items.length, 2, 'T01 2 cards');
   assert.equal(res.items[0].windowKind, 'current');
-  assert.equal(res.items[0].label, '当前用量');
+  assert.equal(res.items[0].headingExplicit, true);
+  assert.equal('label' in res.items[0], false);
   assert.equal(res.items[0].percent, 3);
   assert.equal(res.items[1].windowKind, 'weekly');
-  assert.equal(res.items[1].label, '每周用量');
+  assert.equal(res.items[1].headingExplicit, true);
   assert.equal(res.items[1].percent, 18);
   assert.equal(res.summaryLines.length, 0);
   console.log('PASS T01: 2-card Angular DOM without <main> + mat-icon stripped');
@@ -172,20 +291,24 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(res.ok, true);
   assert.equal(res.items.length, 1);
   assert.equal(res.items[0].windowKind, 'current');
-  assert.equal(res.items[0].label, '当前用量');
+  assert.equal(res.items[0].headingExplicit, true);
   assert.equal(res.items[0].percent, 3);
-  console.log('PASS T02: Single bar + "每周" footnote -> stays 当前用量 (never weekly)');
+  console.log('PASS T02: Single bar + "每周" footnote -> raw extraction stays current');
 }
 
 // T03: Nested progressbar + Angular mat-spinner + display:none hidden bar
 {
   const doc = makeDoc([
     el('mat-spinner', { role: 'progressbar', mode: 'indeterminate' }, []),
-    el('div', { style: { display: 'none' } }, [el('div', { role: 'progressbar', 'aria-valuenow': '99' }, [])]),
+    el('div', { style: { display: 'none' } }, [
+      el('div', { role: 'progressbar', 'aria-valuenow': '99' }, []),
+    ]),
     el('div', {}, [
       el('div', {}, [
         el('span', {}, ['当前用量']),
-        el('div', { role: 'progressbar', 'aria-valuenow': '5' }, [el('div', { role: 'progressbar', 'aria-valuenow': '5' }, [])]),
+        el('div', { role: 'progressbar', 'aria-valuenow': '5' }, [
+          el('div', { role: 'progressbar', 'aria-valuenow': '5' }, []),
+        ]),
         el('span', {}, ['重置时间：15:42']),
       ]),
       el('div', {}, [
@@ -208,7 +331,9 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
 {
   const fakeSidebarMail = ['sample-acct', 'example.org'].join('@');
   const doc = makeDoc([
-    el('nav', {}, [el('div', {}, ['发起新对话', '每周周报机密数据', 'Gemini 出了点问题怎么修', fakeSidebarMail])]),
+    el('nav', {}, [
+      el('div', {}, ['发起新对话', '每周周报机密数据', 'Gemini 出了点问题怎么修', fakeSidebarMail]),
+    ]),
     el('div', {}, [
       el('div', {}, [
         el('span', {}, ['当前用量']),
@@ -224,7 +349,10 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.ok(!serialized.includes('发起新对话'));
   assert.ok(!serialized.includes('每周周报'));
   assert.ok(!serialized.includes(fakeSidebarMail));
-  assert.equal(parser.redactEmail(`联系 ${['user.name+tag', 'example.org'].join('@')} 获取帮助`), '联系 获取帮助');
+  assert.equal(
+    parser.redactEmail(`联系 ${['user.name+tag', 'example.org'].join('@')} 获取帮助`),
+    '联系 获取帮助',
+  );
   console.log('PASS T04: Zero sidebar privacy leak & zero false upstream_error');
 }
 
@@ -262,33 +390,67 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   console.log('PASS T05: English bilingual + time boundary edge cases');
 }
 
-// T06: Adversarial duplicate/conflicting items normalization
+// T06: Browser-side lightweight exact-duplicate deduplication vs raw conflict passthrough to Swift
 {
-  const twoWeeklyConflict = parser.normalizeUsageItems([
-    { windowKind: 'weekly', percent: 3, valueKind: 'used', resetText: '重置时间：15:42', resetAtMs: NOW + 3 * 3600_000 },
-    { windowKind: 'weekly', percent: 25, valueKind: 'used', resetText: '周四 06:00 重置', resetAtMs: NOW + 3 * 86400_000 },
-  ], NOW);
-  assert.equal(twoWeeklyConflict.length, 2);
-  assert.equal(twoWeeklyConflict[0].windowKind, 'current');
-  assert.equal(twoWeeklyConflict[1].windowKind, 'weekly');
+  const duplicateBarsDoc = makeDoc([
+    el('div', {}, [
+      el('div', {}, [
+        el('h3', {}, ['每周用量']),
+        el('div', { role: 'progressbar', 'aria-valuenow': '3' }, []),
+        el('span', {}, ['重置时间：15:42']),
+      ]),
+      el('div', {}, [
+        el('h3', {}, ['每周用量']),
+        el('div', { role: 'progressbar', 'aria-valuenow': '3' }, []),
+        el('span', {}, ['重置时间：15:42']),
+      ]),
+    ]),
+  ]);
+  const dupRes = parser.extractUsageFromDOM(duplicateBarsDoc, LOC, NOW);
+  assert.equal(dupRes.items.length, 1, 'Exact duplicate DOM cards deduplicated so background/content do not miscount 2 cards');
+  assert.equal(dupRes.items[0].windowKind, 'weekly', 'Browser parser does not rewrite windowKind');
 
-  const twoIdenticalWeekly = parser.normalizeUsageItems([
-    { windowKind: 'weekly', percent: 3, valueKind: 'used', resetText: '重置时间：15:42', resetAtMs: NOW + 3 * 3600_000 },
-    { windowKind: 'weekly', percent: 3, valueKind: 'used', resetText: '重置时间：15:42', resetAtMs: NOW + 3 * 3600_000 },
-  ], NOW);
-  assert.equal(twoIdenticalWeekly.length, 1);
-  assert.equal(twoIdenticalWeekly[0].windowKind, 'current');
-  console.log('PASS T06: Adversarial dual-weekly conflict & exact duplicate normalization');
+  const twoDistinctWeeklyDoc = makeDoc([
+    el('div', {}, [
+      el('div', {}, [
+        el('h3', {}, ['每周用量']),
+        el('div', { role: 'progressbar', 'aria-valuenow': '25' }, []),
+        el('span', {}, ['周四 06:00 重置']),
+      ]),
+      el('div', {}, [
+        el('h3', {}, ['每周用量']),
+        el('div', { role: 'progressbar', 'aria-valuenow': '3' }, []),
+        el('span', {}, ['重置时间：15:42']),
+      ]),
+    ]),
+  ]);
+  const conflictRes = parser.extractUsageFromDOM(twoDistinctWeeklyDoc, LOC, NOW);
+  assert.equal(conflictRes.items.length, 2, 'Distinct conflicting cards passed intact to Swift for normalization');
+  assert.equal(conflictRes.items[0].percent, 25);
+  assert.equal(conflictRes.items[1].percent, 3);
+  console.log('PASS T06: Lightweight exact-duplicate deduplication & raw conflict passthrough');
 }
 
-// T07: Explicit single "每周用量" card in final 3 hours keeps weekly
+// T07: Raw DOM extraction preserves explicit heading flag on single weekly card in final 3 hours
 {
-  const explicitWeekly = parser.normalizeUsageItems([
-    { windowKind: 'weekly', _headingExplicit: true, percent: 85, valueKind: 'used', resetText: '重置时间：15:42', resetAtMs: NOW + 3 * 3600_000 },
-  ], NOW);
-  assert.equal(explicitWeekly.length, 1);
-  assert.equal(explicitWeekly[0].windowKind, 'weekly');
-  console.log('PASS T07: Explicit single weekly card in last 3h preserved');
+  const singleWeeklyDoc = makeDoc([
+    el('div', {}, [
+      el('div', {}, [
+        el('h3', {}, ['每周用量']),
+        el('div', { role: 'progressbar', 'aria-valuenow': '85' }, []),
+        el('span', {}, ['已用 85%']),
+        el('span', {}, ['重置时间：15:42']),
+      ]),
+    ]),
+  ]);
+  const res = parser.extractUsageFromDOM(singleWeeklyDoc, LOC, NOW);
+  assert.equal(res.ok, true);
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0].windowKind, 'weekly');
+  assert.equal(res.items[0].headingExplicit, true);
+  assert.equal(res.items[0].percent, 85);
+  assert.ok(res.items[0].resetAtMs > NOW && res.items[0].resetAtMs - NOW <= 4 * 3600_000);
+  console.log('PASS T07: Raw DOM extraction preserves headingExplicit=true on single weekly card in last 3h');
 }
 
 // T09: Pre-bar subtitle mentioning "每周" + real-world compact Chinese date "12月9日2:42"
@@ -338,19 +500,27 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
         el('div', {}, ['用量限额', 'ULTRA']),
         el('div', { _rect: zeroRect }, [
           el('h3', {}, ['当前用量']),
-          el('mat-progress-bar', { role: 'progressbar', 'aria-valuenow': '4', _rect: zeroRect, style: { opacity: '0' } }, []),
+          el(
+            'mat-progress-bar',
+            { role: 'progressbar', 'aria-valuenow': '4', _rect: zeroRect, style: { opacity: '0' } },
+            [],
+          ),
           el('span', {}, ['已用 4%']),
           el('span', {}, ['重置时间：16:30']),
         ]),
         el('div', { _rect: zeroRect }, [
           el('h3', {}, ['每周用量']),
-          el('mat-progress-bar', { role: 'progressbar', 'aria-valuenow': '21', _rect: zeroRect, style: { opacity: '0' } }, []),
+          el(
+            'mat-progress-bar',
+            { role: 'progressbar', 'aria-valuenow': '21', _rect: zeroRect, style: { opacity: '0' } },
+            [],
+          ),
           el('span', {}, ['已用 21%']),
           el('span', {}, ['周四 06:00 重置']),
         ]),
       ]),
     ],
-    { hidden: true, visibilityState: 'hidden', bodyRect: { width: 1280, height: 800 } }
+    { hidden: true, visibilityState: 'hidden', bodyRect: { width: 1280, height: 800 } },
   );
   const res = parser.extractUsageFromDOM(doc, LOC, NOW);
   assert.equal(res.ready, true);
@@ -380,7 +550,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   const wrongPathRes = parser.extractUsageFromDOM(
     makeDoc([el('div', {}, ['你好，今天想聊些什么？'])]),
     { href: 'https://gemini.google.com/u/0/app', pathname: '/u/0/app' },
-    NOW
+    NOW,
   );
   assert.equal(wrongPathRes.ready, false);
   assert.equal(wrongPathRes.reason, 'wrong_path');
@@ -395,7 +565,11 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
       ]),
       el('div', {}, [
         el('h3', {}, ['每周用量']),
-        el('md-linear-progress', { _shadow: [el('div', { role: 'progressbar', 'aria-valuetext': '剩余82%' }, [])] }, []),
+        el(
+          'md-linear-progress',
+          { _shadow: [el('div', { role: 'progressbar', 'aria-valuetext': '剩余82%' }, [])] },
+          [],
+        ),
         el('span', {}, ['重置时间：12月10日 06:00']),
       ]),
     ]),
@@ -472,7 +646,11 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
       el('div', {}, ['ULTRA']),
       el('div', {}, [
         el('h3', {}, ['当前用量']),
-        el('mat-progress-bar', { role: 'progressbar', 'aria-hidden': 'true', 'aria-valuenow': '0', 'aria-valuemax': '100' }, []),
+        el(
+          'mat-progress-bar',
+          { role: 'progressbar', 'aria-hidden': 'true', 'aria-valuenow': '0', 'aria-valuemax': '100' },
+          [],
+        ),
         el('span', {}, ['已用 0%']),
         el('span', {}, ['重置时间：20:42']),
       ]),
@@ -497,42 +675,66 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   const locU1 = { href: LOC.href.replace('0', '1'), pathname: LOC.pathname.replace('0', '1') };
   const fakeMailB = ['shadow-owner', 'example.org'].join('@');
   const openShadowCardsDoc = makeDoc([
-    el('bard-sidenav', {
-      _shadow: [
-        el('div', {}, ['每周私密路线图 77%', fakeMailB]),
-        el('div', { role: 'progressbar', 'aria-valuenow': '77' }, []),
-      ],
-    }, []),
-    el('gemini-usage-dashboard', {
-      _shadow: [
-        el('div', {}, ['用量限额', 'ULTRA']),
-        el('div', { class: 'shadow-grid' }, [
-          el('gemini-usage-card', {
-            _shadow: [
-              el('div', { class: 'card-shell' }, [
-                el('h3', {}, ['当前用量']),
-                el('div', { role: 'progressbar', 'aria-hidden': 'true', 'aria-valuenow': '0', 'aria-valuemax': '100' }, []),
-                el('span', {}, ['已用 0%']),
-                el('span', {}, ['重置时间：20:42']),
-              ]),
-            ],
-          }, []),
-          el('gemini-usage-card', {
-            _shadow: [
-              el('div', { class: 'card-shell' }, [
-                el('h3', {}, ['每周用量']),
-                el('md-linear-progress', {
-                  'aria-hidden': 'true',
-                  _shadow: [el('div', { role: 'progressbar', 'aria-valuenow': '2', 'aria-valuemax': '100' }, [])],
-                }, []),
-                el('span', {}, ['已用 2%']),
-                el('span', {}, ['重置时间：12月9日2:42']),
-              ]),
-            ],
-          }, []),
-        ]),
-      ],
-    }, []),
+    el(
+      'bard-sidenav',
+      {
+        _shadow: [
+          el('div', {}, ['每周私密路线图 77%', fakeMailB]),
+          el('div', { role: 'progressbar', 'aria-valuenow': '77' }, []),
+        ],
+      },
+      [],
+    ),
+    el(
+      'gemini-usage-dashboard',
+      {
+        _shadow: [
+          el('div', {}, ['用量限额', 'ULTRA']),
+          el('div', { class: 'shadow-grid' }, [
+            el(
+              'gemini-usage-card',
+              {
+                _shadow: [
+                  el('div', { class: 'card-shell' }, [
+                    el('h3', {}, ['当前用量']),
+                    el(
+                      'div',
+                      { role: 'progressbar', 'aria-hidden': 'true', 'aria-valuenow': '0', 'aria-valuemax': '100' },
+                      [],
+                    ),
+                    el('span', {}, ['已用 0%']),
+                    el('span', {}, ['重置时间：20:42']),
+                  ]),
+                ],
+              },
+              [],
+            ),
+            el(
+              'gemini-usage-card',
+              {
+                _shadow: [
+                  el('div', { class: 'card-shell' }, [
+                    el('h3', {}, ['每周用量']),
+                    el(
+                      'md-linear-progress',
+                      {
+                        'aria-hidden': 'true',
+                        _shadow: [el('div', { role: 'progressbar', 'aria-valuenow': '2', 'aria-valuemax': '100' }, [])],
+                      },
+                      [],
+                    ),
+                    el('span', {}, ['已用 2%']),
+                    el('span', {}, ['重置时间：12月9日2:42']),
+                  ]),
+                ],
+              },
+              [],
+            ),
+          ]),
+        ],
+      },
+      [],
+    ),
   ]);
   const resShadow = parser.extractUsageFromDOM(openShadowCardsDoc, locU1, NOW);
   assert.equal(resShadow.ok, true);
@@ -543,12 +745,24 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.ok(!JSON.stringify(resShadow).includes('私密路线图') && !JSON.stringify(resShadow).includes(fakeMailB));
 
   const openShadowTextOnlyDoc = makeDoc([
-    el('gemini-usage-view', {
-      _shadow: [
-        el('div', {}, [el('h3', {}, ['Current usage']), el('span', {}, ['100% remaining']), el('span', {}, ['Resets at 8:42 PM'])]),
-        el('div', {}, [el('h3', {}, ['Weekly usage']), el('span', {}, ['98% remaining']), el('span', {}, ['Resets Wed, 2:42 AM'])]),
-      ],
-    }, []),
+    el(
+      'gemini-usage-view',
+      {
+        _shadow: [
+          el('div', {}, [
+            el('h3', {}, ['Current usage']),
+            el('span', {}, ['100% remaining']),
+            el('span', {}, ['Resets at 8:42 PM']),
+          ]),
+          el('div', {}, [
+            el('h3', {}, ['Weekly usage']),
+            el('span', {}, ['98% remaining']),
+            el('span', {}, ['Resets Wed, 2:42 AM']),
+          ]),
+        ],
+      },
+      [],
+    ),
   ]);
   const resShadowText = parser.extractUsageFromDOM(openShadowTextOnlyDoc, LOC, NOW);
   assert.equal(resShadowText.ok, true);
@@ -564,12 +778,32 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   const failRes = parser.extractUsageFromDOM(unhydratedDoc, locU1, NOW);
   assert.equal(failRes.ready, false);
   assert.equal(failRes.reason, 'no_quota_cards');
-  const expectedDiagKeys = ['bodyTags', 'bodyTextLen', 'hasCurHeading', 'hasSpinner', 'hasWkHeading', 'iframeCount', 'path', 'pctLines', 'rawBars', 'rescueLines', 'textLines', 'validBars'];
+  const expectedDiagKeys = [
+    'bodyTags',
+    'bodyTextLen',
+    'hasCurHeading',
+    'hasSpinner',
+    'hasWkHeading',
+    'iframeCount',
+    'path',
+    'pctLines',
+    'rawBars',
+    'rescueLines',
+    'textLines',
+    'validBars',
+  ];
   assert.deepEqual(Object.keys(failRes.diag).sort(), expectedDiagKeys);
   const serializedDiag = JSON.stringify(failRes.diag);
-  assert.ok(!serializedDiag.includes('内部路线图清单') && !serializedDiag.includes(fakeMailC) && !serializedDiag.includes('sample_text_xyz'));
+  assert.ok(
+    !serializedDiag.includes('内部路线图清单') &&
+      !serializedDiag.includes(fakeMailC) &&
+      !serializedDiag.includes('sample_text_xyz'),
+  );
 
-  const slugLoc = { href: LOC.href.replace('usage', 'chat-slug-98765'), pathname: LOC.pathname.replace('usage', 'chat-slug-98765') };
+  const slugLoc = {
+    href: LOC.href.replace('usage', 'chat-slug-98765'),
+    pathname: LOC.pathname.replace('usage', 'chat-slug-98765'),
+  };
   const slugRes = parser.extractUsageFromDOM(unhydratedDoc, slugLoc, NOW);
   assert.equal(slugRes.ready, false);
   assert.ok(!JSON.stringify(slugRes).includes('chat-slug-98765'));
@@ -593,10 +827,17 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
           el('span', {}, ['重置时间：20:42']),
         ]),
         el('div', { class: 'card-weekly-no-bar' }, [
-          el('div', { class: 'left' }, [el('span', {}, ['每周限额']), el('span', {}, ['重置时间：12月9日2:42'])]),
+          el('div', { class: 'left' }, [
+            el('span', {}, ['每周限额']),
+            el('span', {}, ['重置时间：12月9日2:42']),
+          ]),
           el('span', { class: 'right' }, ['已使用 3%']),
         ]),
-        el('div', { class: 'extra' }, [el('span', {}, ['用量设置']), el('span', {}, ['额外用量']), el('span', {}, ['已关闭'])]),
+        el('div', { class: 'extra' }, [
+          el('span', {}, ['用量设置']),
+          el('span', {}, ['额外用量']),
+          el('span', {}, ['已关闭']),
+        ]),
       ]),
     ]),
   ]);
@@ -620,8 +861,16 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     el('div', { class: 'cdk-overlay-container' }, [
       el('div', { role: 'dialog', 'aria-modal': 'true' }, [
         el('span', {}, ['ULTRA']),
-        el('div', {}, [el('span', {}, ['当前用量']), el('span', {}, ['已使用 15%']), el('span', {}, ['重置时间：20:42'])]),
-        el('div', {}, [el('span', {}, ['每周限额']), el('span', {}, ['重置时间：12月9日2:42']), el('span', {}, ['已使用 3%'])]),
+        el('div', {}, [
+          el('span', {}, ['当前用量']),
+          el('span', {}, ['已使用 15%']),
+          el('span', {}, ['重置时间：20:42']),
+        ]),
+        el('div', {}, [
+          el('span', {}, ['每周限额']),
+          el('span', {}, ['重置时间：12月9日2:42']),
+          el('span', {}, ['已使用 3%']),
+        ]),
       ]),
     ]),
   ]);
@@ -655,7 +904,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   console.log('PASS T17: Zero unhydrated sidebar/v2-leaf leak');
 }
 
-// T12: Upstream error & auth_required DOM detection + content.js #gum_bind scrub & manifest v5.0.0 contract
+// T12: Upstream error & auth_required DOM detection + content.js #gum_bind scrub & manifest v5.1.0 contract
 {
   const upstreamDoc = makeDoc([el('main', {}, [el('div', {}, ['出了点问题，请稍后重试'])])]);
   const upRes = parser.extractUsageFromDOM(upstreamDoc, LOC, NOW);
@@ -671,7 +920,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(authRes.errorCode, 'auth_required');
 
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
-  assert.equal(manifest.version, '5.0.0');
+  assert.equal(manifest.version, '5.1.0');
   assert.ok(manifest.key && manifest.key.startsWith('MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A'));
   assert.deepEqual(manifest.permissions, ['nativeMessaging', 'tabs', 'scripting', 'alarms', 'storage']);
   assert.equal(manifest.permissions.includes('identity'), false);
@@ -682,39 +931,77 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     const sent = [];
     let replaced = null;
     const sb = {
-      location: { href: `${LOC.href}?pli=1${hash}`, pathname: LOC.pathname, search: '?pli=1', hash },
-      history: { replaceState: (_s, _t, u) => { replaced = u; } },
-      chrome: { runtime: { sendMessage: (m) => { sent.push(m); return Promise.resolve({ ok: true }); } } },
+      location: {
+        href: `${LOC.href}?pli=1${hash}`,
+        pathname: LOC.pathname,
+        search: '?pli=1',
+        hash,
+      },
+      history: {
+        replaceState: (_s, _t, u) => {
+          replaced = u;
+        },
+      },
+      chrome: {
+        runtime: {
+          sendMessage: (m) => {
+            sent.push(m);
+            return Promise.resolve({ ok: true });
+          },
+        },
+      },
       document: {},
-      Date, String, Array, JSON,
-      setInterval: () => 1, clearInterval: () => {},
+      Date,
+      String,
+      Array,
+      JSON,
+      setInterval: () => 1,
+      clearInterval: () => {},
     };
     sb.globalThis = sb;
     vm.runInNewContext(fs.readFileSync(CONTENT_PATH, 'utf8'), sb);
     return { sent, replaced };
   };
+
   const okBind = runContent(`${bindPrefix}ABCDEF0123456789abcdef0123456789`);
   assert.equal(okBind.sent.length, 1);
   assert.equal(okBind.sent[0].type, 'claim_bind');
   assert.equal(okBind.sent[0].nonce, 'abcdef0123456789abcdef0123456789');
   assert.equal(okBind.replaced, '/u/0/usage?pli=1');
   assert.equal(runContent(`${bindPrefix}short`).sent.length, 0);
-  console.log('PASS T12: Upstream/auth DOM states + manifest v5.0.0 permissions + content.js #gum_bind scrub');
+  console.log('PASS T12: Upstream/auth DOM states + manifest v5.1.0 permissions + content.js #gum_bind scrub');
 }
 
 // T13: Real Angular Material <mat-sidenav-container>/<bard-sidenav-container> & <mat-drawer-container> + Minimal Popup
 {
   if (typeof parser.isExcludedElement === 'function') {
     for (const layoutTag of [
-      'mat-sidenav-container', 'bard-sidenav-container', 'mat-sidenav-content', 'bard-sidenav-content',
-      'mat-drawer-container', 'mat-drawer-content', 'sidenav-wrapper', 'bard-sidenav-shell',
-      'sidebar-layout', 'drawer-viewport', 'sidenav-main', 'drawer-body',
+      'mat-sidenav-container',
+      'bard-sidenav-container',
+      'mat-sidenav-content',
+      'bard-sidenav-content',
+      'mat-drawer-container',
+      'mat-drawer-content',
+      'sidenav-wrapper',
+      'bard-sidenav-shell',
+      'sidebar-layout',
+      'drawer-viewport',
+      'sidenav-main',
+      'drawer-body',
     ]) {
       assert.equal(parser.isExcludedElement(el(layoutTag, {}, [])), false);
     }
     for (const panelTag of [
-      'mat-sidenav', 'bard-sidenav', 'mat-drawer', 'side-nav', 'sidebar',
-      'app-main-sidebar', 'chat-history', 'conversation-list', 'nav', 'aside',
+      'mat-sidenav',
+      'bard-sidenav',
+      'mat-drawer',
+      'side-nav',
+      'sidebar',
+      'app-main-sidebar',
+      'chat-history',
+      'conversation-list',
+      'nav',
+      'aside',
     ]) {
       assert.equal(parser.isExcludedElement(el(panelTag, {}, [])), true);
     }
@@ -728,7 +1015,12 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
           el('mat-sidenav', {}, [
             el('chat-history', {}, [
               el('conversation-list', {}, [
-                el('div', {}, ['私密侧栏标题：2026 核心财务预测', '每周用量复盘草稿', '出了点问题排障笔记', fakeOwnerMail]),
+                el('div', {}, [
+                  '私密侧栏标题：2026 核心财务预测',
+                  '每周用量复盘草稿',
+                  '出了点问题排障笔记',
+                  fakeOwnerMail,
+                ]),
                 el('div', { role: 'progressbar', 'aria-valuenow': '95' }, []),
               ]),
             ]),
@@ -814,27 +1106,61 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(resDrawer.items[1].percent, 62);
   assert.ok(!JSON.stringify(resDrawer).includes('私密抽屉对话'));
 
-  const nodes = new Map(['dot', 'profileLabel', 'stateLabel', 'checkBtn', 'syncBtn'].map((id) => [id, {
-    className: '', textContent: '', title: '', disabled: false, listeners: {},
-    classList: { add(c) { this._c = c; } },
-    addEventListener(e, fn) { this.listeners[e] = fn; },
-  }]));
+  const nodes = new Map(
+    ['dot', 'profileLabel', 'stateLabel', 'checkBtn', 'syncBtn'].map((id) => [
+      id,
+      {
+        className: '',
+        textContent: '',
+        title: '',
+        disabled: false,
+        listeners: {},
+        classList: {
+          add(c) {
+            this._c = c;
+          },
+        },
+        addEventListener(e, fn) {
+          this.listeners[e] = fn;
+        },
+      },
+    ]),
+  );
   let popupCb = null;
   vm.runInNewContext(fs.readFileSync(POPUP_PATH, 'utf8'), {
     document: { getElementById: (id) => nodes.get(id) },
-    chrome: { runtime: { lastError: null, sendMessage: (_m, cb) => { popupCb = cb; } } },
-    Boolean, setInterval: () => 1, clearInterval: () => {},
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage: (_m, cb) => {
+          popupCb = cb;
+        },
+      },
+    },
+    Boolean,
+    setInterval: () => 1,
+    clearInterval: () => {},
   });
-  popupCb({ connected: true, boundProfileDir: 'Profile 2', boundDisplayName: '工作主号', inFlight: false });
+  popupCb({
+    connected: true,
+    boundProfileDir: 'Profile 2',
+    boundDisplayName: '工作主号',
+    inFlight: false,
+  });
   assert.equal(nodes.get('profileLabel').textContent, '工作主号');
   assert.equal(nodes.get('syncBtn').disabled, false);
-  popupCb({ connected: true, boundProfileDir: null, boundDisplayName: null, inFlight: false });
+  popupCb({
+    connected: true,
+    boundProfileDir: null,
+    boundDisplayName: null,
+    inFlight: false,
+  });
   assert.equal(nodes.get('profileLabel').textContent, '待菜单栏关联');
   assert.equal(nodes.get('syncBtn').disabled, true);
-  console.log('PASS T13: Angular Material <mat-sidenav-container>/<mat-drawer-container> + v5.0.0 minimal popup');
+  console.log('PASS T13: Angular Material <mat-sidenav-container>/<mat-drawer-container> + v5.1.0 minimal popup');
 }
 
-// T08: Security URL validation + background.js passive_tab & #gum_bind contract
+// T08: Security URL validation + background.js extVersion handshake, slim StateEnvelope, passive_tab & #gum_bind contract
 {
   const canonicalBase = LOC.href.replace('/u/0/usage', '');
   const wrongHostUrl = LOC.href.replace('gemini.google.com', ['gemini.google.com', 'example', 'org'].join('.'));
@@ -859,21 +1185,47 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   let storageCleared = false;
   let storageSaved = {};
 
+  const bgSource = fs.readFileSync(BACKGROUND_PATH, 'utf8');
+  assert.ok(bgSource.includes('REUSE_TAB_TIMEOUT_MS = 15000'), 'Expected 15000ms reuse tab timeout');
+  assert.ok(bgSource.includes('COLD_TAB_TIMEOUT_MS = 17000'), 'Expected 17000ms cold background tab timeout');
+
   const bgSandbox = {
-    URL, Date, Math, Promise, Map, Set, Boolean, String, Number, Array, JSON,
-    setTimeout: (fn) => { fn(); return 1; },
+    URL,
+    Date,
+    Math,
+    Promise,
+    Map,
+    Set,
+    Boolean,
+    String,
+    Number,
+    Array,
+    JSON,
+    setTimeout: (fn) => {
+      fn();
+      return 1;
+    },
     clearTimeout: () => {},
     chrome: {
       runtime: {
         id: 'nnicicidikekpkldgibphoolhpaaegjg',
         lastError: null,
+        getManifest: () => ({ version: '5.1.0' }),
         connectNative: () => ({
           postMessage: (m) => hostPosted.push(m),
           disconnect: () => {},
-          onMessage: { addListener: (fn) => { portMsgListener = fn; } },
+          onMessage: {
+            addListener: (fn) => {
+              portMsgListener = fn;
+            },
+          },
           onDisconnect: { addListener: () => {} },
         }),
-        onMessage: { addListener: (fn) => { onMessageHandler = fn; } },
+        onMessage: {
+          addListener: (fn) => {
+            onMessageHandler = fn;
+          },
+        },
         onStartup: { addListener: () => {} },
         onInstalled: { addListener: () => {} },
       },
@@ -881,25 +1233,78 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
         local: {
           get: async () => storageSaved,
           set: (obj) => Object.assign(storageSaved, obj),
-          clear: () => { storageCleared = true; storageSaved = {}; },
-          remove: () => { storageCleared = true; storageSaved = {}; },
+          clear: () => {
+            storageCleared = true;
+            storageSaved = {};
+          },
+          remove: () => {
+            storageCleared = true;
+            storageSaved = {};
+          },
         },
       },
-      alarms: { get: (_n, cb) => cb(null), create: () => {}, onAlarm: { addListener: () => {} } },
-      tabs: { onUpdated: { addListener: (fn) => { onUpdatedHandler = fn; } }, query: async () => [], create: async () => ({ id: 9 }), remove: async () => {} },
+      alarms: {
+        get: (_n, cb) => cb(null),
+        create: () => {},
+        onAlarm: { addListener: () => {} },
+      },
+      tabs: {
+        onUpdated: {
+          addListener: (fn) => {
+            onUpdatedHandler = fn;
+          },
+        },
+        query: async () => [],
+        create: async () => ({ id: 9 }),
+        remove: async () => {},
+      },
       windows: { getAll: async () => [] },
       scripting: { executeScript: async () => [] },
     },
   };
-  vm.runInNewContext(fs.readFileSync(BACKGROUND_PATH, 'utf8'), bgSandbox);
+  vm.runInNewContext(bgSource, bgSandbox);
   await new Promise((r) => setImmediate(r));
 
-  for (const badUrl of [`${canonicalBase}/u/2/usage`, wrongHostUrl, plainSchemeUrl, portCustomUrl, userPartUrl, chatAppUrl]) {
+  const helloMsg = hostPosted.find((m) => m.type === 'hello');
+  assert.ok(helloMsg, 'Expected initial hello frame');
+  assert.equal(helloMsg.extVersion, '5.1.0', 'Expected hello to report extVersion from manifest');
+
+  let popupStatusRes = null;
+  onMessageHandler({ type: 'popup_status' }, { id: 'nnicicidikekpkldgibphoolhpaaegjg' }, (r) => {
+    popupStatusRes = r;
+  });
+  await new Promise((r) => setImmediate(r));
+  const pingMsg = hostPosted.find((m) => m.type === 'ping');
+  assert.ok(pingMsg, 'Expected ping frame on popup_status');
+  assert.equal(pingMsg.extVersion, '5.1.0', 'Expected ping to report extVersion from manifest');
+
+  portMsgListener({
+    type: 'pong',
+    pid: 12345,
+    schemaVersion: 5,
+    boundProfileDir: 'Default',
+    boundDisplayName: '工作主号',
+    inFlight: false,
+    reqId: pingMsg.reqId,
+  });
+  assert.equal(storageSaved.boundProfileDir, 'Default');
+  assert.ok(popupStatusRes !== null);
+
+  for (const badUrl of [
+    `${canonicalBase}/u/2/usage`,
+    wrongHostUrl,
+    plainSchemeUrl,
+    portCustomUrl,
+    userPartUrl,
+    chatAppUrl,
+  ]) {
     let reply = null;
     onMessageHandler(
       { type: 'passive_usage', payload: { ready: true, ok: true, items: [] } },
       { id: 'nnicicidikekpkldgibphoolhpaaegjg', tab: { id: 42, url: badUrl } },
-      (r) => { reply = r; }
+      (r) => {
+        reply = r;
+      },
     );
     assert.equal(reply?.ok, false, `T08 rejects non-canonical passive_tab URL: ${badUrl}`);
   }
@@ -909,7 +1314,9 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
     onMessageHandler(
       { type: 'passive_usage', payload: { ready: true, ok: true, accountPath: '/u/0/usage', items: [] } },
       { id: 'nnicicidikekpkldgibphoolhpaaegjg', tab: { id: 43, url: goodUrl } },
-      (r) => { reply = r; }
+      (r) => {
+        reply = r;
+      },
     );
     assert.equal(reply?.ok, true, `T08 accepts canonical passive_tab URL: ${goodUrl}`);
   }
@@ -931,7 +1338,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(storageSaved.boundProfileDir, 'Profile 2');
   portMsgListener({ type: 'profile_resolved', profileDir: null });
   assert.equal(storageCleared, true);
-  console.log('PASS T08: Strict URL validator, passive_tab canonical guard & #gum_bind capture');
+  console.log('PASS T08: Strict URL validator, extVersion handshake, slim StateEnvelope, passive_tab & #gum_bind capture');
 }
 
 console.log('ALL_PARSER_TESTS_PASSED (T01..T17)');

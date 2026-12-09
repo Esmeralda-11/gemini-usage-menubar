@@ -1,14 +1,14 @@
 import Darwin
 import Foundation
 
-// MARK: - Pure-Swift Chrome Native Messaging Host & AF_UNIX Bridge (v5.0.0 · Zero AppKit · Zero Node.js)
+// MARK: - Pure-Swift Chrome Native Messaging Host & AF_UNIX Bridge (v5.1.0 · Zero AppKit · Zero Node.js)
 
 enum NativeHost {
   static let schemaVersion = 5
-  static let heartbeatMs = 20_000
-  static let staleHostTTLMs: Double = 60_000
+  static let heartbeatMs = 60_000
+  static let staleHostTTLMs: Double = BridgePaths.staleHostTTLMs
   static let errorBackoffMs: Double = 180_000
-  static let inFlightTimeoutMs = 18_000
+  static let inFlightTimeoutMs = 22_000
   static let maxFrameBytes: UInt32 = 4 * 1024 * 1024
   static let backoffErrorCodes: Set<String> = ["upstream_error", "rate_limited"]
   static let quotaAllowlistRE =
@@ -97,8 +97,8 @@ enum NativeHost {
 // MARK: - Wire Payloads
 
 private struct InboundMsg: Decodable {
-  let type: String?, reqId: Int?, profileDir: String?, nonce: String?, url: String?, ok: Bool?,
-    source: String?
+  let type: String?, reqId: Int?, profileDir: String?, extVersion: String?, nonce: String?,
+    url: String?, ok: Bool?, source: String?
   let accountPath: String?, planTier: String?, items: [QuotaItem]?, summaryLines: [String]?
   let errorCode: String?, errorText: String?, diag: RawDiag?
   struct RawDiag: Decodable {
@@ -146,34 +146,22 @@ private struct ProfileResolvedMsg: Encodable {
 }
 
 private struct StateEnvelope: Encodable {
-  let type: String?
-  let status: String?
-  let connected: Bool?
-  let ts: Int64?
+  let type: String
   let pid: Int32
-  let schemaVersion: Int
   let boundProfileDir: String?
   let boundDisplayName: String?
-  let availableProfiles: [CachedChromeProfile]
-  let snapshot: UsageSnapshot
-  let config: SharedConfig
   let inFlight: Bool
   let reqId: Int?
-  let conflictError: String?
+  let schemaVersion: Int
 
   enum CodingKeys: String, CodingKey {
-    case type, status, connected, ts, pid, schemaVersion, boundProfileDir, boundDisplayName,
-      availableProfiles, snapshot, config, inFlight, reqId, conflictError
+    case type, pid, boundProfileDir, boundDisplayName, inFlight, reqId, schemaVersion
   }
 
   func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
-    try c.encodeIfPresent(type, forKey: .type)
-    try c.encodeIfPresent(status, forKey: .status)
-    try c.encodeIfPresent(connected, forKey: .connected)
-    try c.encodeIfPresent(ts, forKey: .ts)
+    try c.encode(type, forKey: .type)
     try c.encode(pid, forKey: .pid)
-    try c.encode(schemaVersion, forKey: .schemaVersion)
     if let boundProfileDir {
       try c.encode(boundProfileDir, forKey: .boundProfileDir)
     } else {
@@ -184,12 +172,9 @@ private struct StateEnvelope: Encodable {
     } else {
       try c.encodeNil(forKey: .boundDisplayName)
     }
-    try c.encode(availableProfiles, forKey: .availableProfiles)
-    try c.encode(snapshot, forKey: .snapshot)
-    try c.encode(config, forKey: .config)
     try c.encode(inFlight, forKey: .inFlight)
     try c.encodeIfPresent(reqId, forKey: .reqId)
-    try c.encodeIfPresent(conflictError, forKey: .conflictError)
+    try c.encode(schemaVersion, forKey: .schemaVersion)
   }
 }
 
@@ -205,7 +190,8 @@ private final class NativeHostEngine {
   )
   private static let maxSocketClients = 16
   private var activeSocketClients = 0
-  private var exiting = false, boundProfileDir: String? = nil, inFlight = false
+  private var exiting = false, boundProfileDir: String? = nil, extVersion: String? = nil,
+    inFlight = false
   private var inFlightWorkItem: DispatchWorkItem?, activeLockURL: URL?
   private var pendingSocketFDs: [Int32] = [], listenFD: Int32 = -1
   private var acceptSource: DispatchSourceRead?, heartbeatTimer: DispatchSourceTimer?
@@ -231,7 +217,7 @@ private final class NativeHostEngine {
 
     installSignalAndHeartbeatSources()
     startStdinReaderThread()
-    logLine("v5.0.0 host ready on \(socketURL.path)")
+    logLine("v5.1.0 host ready on \(socketURL.path)")
   }
 
   private func rotateBootLogIfNeeded() {
@@ -482,19 +468,6 @@ private final class NativeHostEngine {
       return
     }
     switch req.cmd {
-    case "status":
-      let p = discoverProfiles()
-      let displayName = boundProfileDir.flatMap { d in p.first(where: { $0.dir == d })?.displayName
-      }
-      replySocket(
-        StateEnvelope(
-          type: nil, status: "ok", connected: true, ts: nil, pid: myPid, schemaVersion: 5,
-          boundProfileDir: boundProfileDir, boundDisplayName: displayName,
-          availableProfiles: p, snapshot: loadSnapshot(for: boundProfileDir, profiles: p),
-          config: loadConfig(profiles: p), inFlight: inFlight, reqId: nil, conflictError: nil
-        ),
-        fd: fd
-      )
     case "refresh":
       triggerRefresh(requestedURL: req.url, socketFD: fd)
     default:
@@ -567,7 +540,8 @@ private final class NativeHostEngine {
     BridgePaths.writeJSON(
       HostRecord(
         connected: connected, pid: myPid, profileDir: boundProfileDir,
-        socketPath: socketURL.standardizedFileURL.path, updatedAtMs: nowMs()), to: hostInfoURL)
+        socketPath: socketURL.standardizedFileURL.path, updatedAtMs: nowMs(),
+        extVersion: extVersion), to: hostInfoURL)
   }
 
   private func pruneDeadHosts() {
@@ -641,16 +615,14 @@ private final class NativeHostEngine {
     }
   }
 
-  private func sendState(type: String, reqId: Int? = nil, conflictError: String? = nil) {
-    let p = discoverProfiles()
-    let displayName = boundProfileDir.flatMap { d in p.first(where: { $0.dir == d })?.displayName }
+  private func sendState(type: String, reqId: Int? = nil) {
+    let displayName = boundProfileDir.flatMap { d in
+      discoverProfiles().first(where: { $0.dir == d })?.displayName
+    }
     sendToExtension(
       StateEnvelope(
-        type: type, status: nil, connected: nil, ts: Int64(nowMs()), pid: myPid, schemaVersion: 5,
-        boundProfileDir: boundProfileDir, boundDisplayName: displayName,
-        availableProfiles: p, snapshot: loadSnapshot(for: boundProfileDir, profiles: p),
-        config: loadConfig(profiles: p), inFlight: inFlight, reqId: reqId,
-        conflictError: conflictError
+        type: type, pid: myPid, boundProfileDir: boundProfileDir, boundDisplayName: displayName,
+        inFlight: inFlight, reqId: reqId, schemaVersion: NativeHost.schemaVersion
       )
     )
   }
@@ -935,6 +907,13 @@ private final class NativeHostEngine {
     }
     switch type {
     case "hello", "ping":
+      if let rawVer = msg.extVersion {
+        let cleanVer = ChromeProfileScanner.redactEmail(rawVer).trimmingCharacters(
+          in: .whitespacesAndNewlines)
+        if !cleanVer.isEmpty {
+          extVersion = String(cleanVer.prefix(32))
+        }
+      }
       let profiles = discoverProfiles()
       let inc = cleanDir(msg.profileDir)
       let (_, claimed) = otherLiveHosts()
@@ -956,18 +935,6 @@ private final class NativeHostEngine {
         sendToExtension(ProfileResolvedMsg(profileDir: nil))
       } else if notify, let b = boundProfileDir {
         sendToExtension(ProfileResolvedMsg(profileDir: b))
-      }
-      sendState(type: "state_sync", reqId: msg.reqId)
-
-    case "set_profile_binding":
-      let profiles = discoverProfiles()
-      let (_, claimed) = otherLiveHosts()
-      if let d = cleanDir(msg.profileDir), claimed.contains(d) {
-        sendState(type: "state_sync", reqId: msg.reqId, conflictError: "该 Chrome 账号已由另一窗口占用，请勿重复绑定")
-        return
-      }
-      if let d = cleanDir(msg.profileDir), isAcceptable(d, profiles: profiles) {
-        applyBind(d, profiles: profiles, notify: true)
       }
       sendState(type: "state_sync", reqId: msg.reqId)
 

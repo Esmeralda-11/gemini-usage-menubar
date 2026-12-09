@@ -3,7 +3,65 @@ import Darwin
 import Foundation
 import Security
 
-// MARK: - Quota & Snapshot Models (Schema v5 · Mathematical Invariants · Zero-PII)
+// MARK: - Semantic Version Comparator (Strict Numeric Segments · Never Lexicographical)
+
+enum SemanticVersion {
+  struct Parsed: Comparable, Equatable, Sendable {
+    let numbers: [Int]
+    let prerelease: String?
+
+    static func < (lhs: Parsed, rhs: Parsed) -> Bool {
+      let count = max(lhs.numbers.count, rhs.numbers.count)
+      for i in 0..<count {
+        let l = i < lhs.numbers.count ? lhs.numbers[i] : 0
+        let r = i < rhs.numbers.count ? rhs.numbers[i] : 0
+        if l != r { return l < r }
+      }
+      switch (lhs.prerelease, rhs.prerelease) {
+      case (.some, nil): return true
+      case (nil, .some): return false
+      case (.some(let lp), .some(let rp)):
+        return lp.localizedStandardCompare(rp) == .orderedAscending
+      case (nil, nil): return false
+      }
+    }
+  }
+
+  static func parse(_ raw: String?) -> Parsed? {
+    guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+      return nil
+    }
+    if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
+    if let plus = s.firstIndex(of: "+") { s = String(s[..<plus]) }
+    var pre: String? = nil
+    if let dash = s.firstIndex(of: "-") {
+      let p = String(s[s.index(after: dash)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+      pre = p.isEmpty ? nil : p
+      s = String(s[..<dash])
+    }
+    let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+    guard !parts.isEmpty else { return nil }
+    var nums: [Int] = []
+    for p in parts {
+      guard !p.isEmpty, p.allSatisfy(\.isNumber), let n = Int(p), n >= 0 else { return nil }
+      nums.append(n)
+    }
+    return Parsed(numbers: nums, prerelease: pre)
+  }
+
+  static func compare(_ lhs: String?, _ rhs: String?) -> ComparisonResult? {
+    guard let l = parse(lhs), let r = parse(rhs) else { return nil }
+    if l < r { return .orderedAscending }
+    if r < l { return .orderedDescending }
+    return .orderedSame
+  }
+
+  static func isOlder(_ candidate: String?, than baseline: String?) -> Bool {
+    compare(candidate, baseline) == .orderedAscending
+  }
+}
+
+// MARK: - Quota & Snapshot Models (Schema v5 · Single Source of Truth · Zero-PII)
 
 struct QuotaItem: Codable, Identifiable, Sendable, Equatable {
   let windowKind: String?
@@ -12,25 +70,31 @@ struct QuotaItem: Codable, Identifiable, Sendable, Equatable {
   let valueKind: String
   let resetText: String
   let resetAtMs: Double?
+  let headingExplicit: Bool?
 
   enum CodingKeys: String, CodingKey {
-    case windowKind, label, percent, valueKind, resetText, resetAtMs
+    case windowKind, label, percent, valueKind, resetText, resetAtMs, headingExplicit
+  }
+  private enum LegacyWireKeys: String, CodingKey {
+    case underscoreHeadingExplicit = "_headingExplicit"
   }
 
   init(
     windowKind: String? = nil, label: String = "", percent: Int, valueKind: String,
-    resetText: String, resetAtMs: Double? = nil
+    resetText: String, resetAtMs: Double? = nil, headingExplicit: Bool? = nil
   ) {
     self.windowKind = windowKind
     self.percent = percent
     self.valueKind = valueKind
     self.resetText = resetText
     self.resetAtMs = resetAtMs
+    self.headingExplicit = headingExplicit
     self.label = label.isEmpty ? ((windowKind == "weekly") ? "每周用量" : "当前用量") : label
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    let lc = try? decoder.container(keyedBy: LegacyWireKeys.self)
     let wk = try c.decodeIfPresent(String.self, forKey: .windowKind)
     let pct: Int
     if let i = try? c.decode(Int.self, forKey: .percent) {
@@ -41,14 +105,28 @@ struct QuotaItem: Codable, Identifiable, Sendable, Equatable {
       throw DecodingError.dataCorruptedError(
         forKey: .percent, in: c, debugDescription: "Invalid percent")
     }
+    let explicitFlag =
+      try c.decodeIfPresent(Bool.self, forKey: .headingExplicit)
+      ?? (try? lc?.decodeIfPresent(Bool.self, forKey: .underscoreHeadingExplicit))
     self.init(
       windowKind: wk,
       label: try c.decodeIfPresent(String.self, forKey: .label) ?? "",
       percent: pct,
       valueKind: try c.decodeIfPresent(String.self, forKey: .valueKind) ?? "used",
       resetText: try c.decodeIfPresent(String.self, forKey: .resetText) ?? "",
-      resetAtMs: try c.decodeIfPresent(Double.self, forKey: .resetAtMs)
+      resetAtMs: try c.decodeIfPresent(Double.self, forKey: .resetAtMs),
+      headingExplicit: explicitFlag
     )
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encodeIfPresent(windowKind, forKey: .windowKind)
+    try c.encode(label, forKey: .label)
+    try c.encode(percent, forKey: .percent)
+    try c.encode(valueKind, forKey: .valueKind)
+    try c.encode(resetText, forKey: .resetText)
+    try c.encodeIfPresent(resetAtMs, forKey: .resetAtMs)
   }
 
   var canonicalKind: String {
@@ -71,7 +149,7 @@ struct QuotaItem: Codable, Identifiable, Sendable, Equatable {
   }
 
   private static let multiDayRE =
-    #"(\d{1,2}\s*月\s*\d{1,2}|\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|(?:周|星期)[日天一二三四五六]|\b(Sun|Mon|Tue|Wed|Thu|Fri|Sat)[a-z]*\b|\d+\s*(?:天|d(?:ays?)?))"#
+    #"(\d{1,2}\s*月\s*\d{1,2}|\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}\b|\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|(?:周|星期)[日天一二三四五六]|\b(Sun|Mon|Tue|Wed|Thu|Fri|Sat)[a-z]*\b|\d+\s*(?:天|d(?:ays?)?\b))"#
   static func hasMultiDayResetMarker(_ s: String) -> Bool {
     s.range(of: multiDayRE, options: [.regularExpression, .caseInsensitive]) != nil
   }
@@ -81,31 +159,46 @@ struct QuotaItem: Codable, Identifiable, Sendable, Equatable {
   {
     struct Entry {
       let rawKind: String?
+      let isExplicit: Bool
       let kind: String
+      let hasWeeklyHintInLabel: Bool
       let pct: Int
       let vk: String
       let text: String
       let ms: Double?
     }
     var dedup: [Entry] = []
-    var seen = Set<String>()
+    var seenByMetric: [String: Set<String>] = [:]
     for r in rawItems {
       let pct = min(100, max(0, r.percent))
       let vk = (r.valueKind == "remaining") ? "remaining" : "used"
       let text = String(ChromeProfileScanner.redactEmail(r.resetText).prefix(80))
       let ms = (r.resetAtMs != nil && r.resetAtMs! > 0 && r.resetAtMs!.isFinite) ? r.resetAtMs : nil
-      guard seen.insert("\(pct)|\(vk)|\(text)|\(ms.map { Int($0 / 60_000.0) } ?? 0)").inserted
-      else { continue }
-      let exp = (r.windowKind == "weekly" || r.windowKind == "current") ? r.windowKind : nil
-      dedup.append(Entry(rawKind: exp, kind: r.canonicalKind, pct: pct, vk: vk, text: text, ms: ms))
+      let rawKind = (r.windowKind == "weekly" || r.windowKind == "current") ? r.windowKind : nil
+      let bucket = ms.map { String(Int(($0 / 60_000.0).rounded())) } ?? "none"
+      let metricKey = "\(pct)|\(vk)|\(text)|\(bucket)"
+      if let prevKinds = seenByMetric[metricKey] {
+        if prevKinds.contains("") || rawKind == nil || prevKinds.contains(rawKind!) {
+          continue
+        }
+      }
+      seenByMetric[metricKey, default: []].insert(rawKind ?? "")
+      let isExp = !legacySchema && (r.headingExplicit ?? (rawKind != nil))
+      let weeklyLabelHint = r.label.contains("周") || r.label.lowercased().contains("week")
+      dedup.append(
+        Entry(
+          rawKind: rawKind, isExplicit: isExp, kind: r.canonicalKind,
+          hasWeeklyHintInLabel: weeklyLabelHint, pct: pct, vk: vk, text: text, ms: ms))
     }
     guard !dedup.isEmpty else { return [] }
     if dedup.count == 1 {
       let o = dedup[0]
+      let isShort =
+        (o.ms != nil) && ((o.ms! - refMs) <= 6 * 3600_000) && !hasMultiDayResetMarker(o.text)
       var k = o.kind
-      if legacySchema || o.rawKind == nil, k == "weekly", let m = o.ms, (m - refMs) <= 6 * 3600_000,
-        !hasMultiDayResetMarker(o.text)
-      {
+      if !o.isExplicit && k == "weekly" && isShort {
+        k = "current"
+      } else if o.rawKind == nil && !o.hasWeeklyHintInLabel {
         k = "current"
       }
       return [
@@ -115,21 +208,33 @@ struct QuotaItem: Codable, Identifiable, Sendable, Equatable {
     }
     let a = dedup[0]
     let b = dedup[1]
+    func weeklyScore(_ e: Entry) -> Int {
+      var score =
+        e.isExplicit
+        ? (e.kind == "weekly" ? 100 : -100)
+        : (e.rawKind != nil || e.hasWeeklyHintInLabel ? (e.kind == "weekly" ? 20 : -20) : 0)
+      if hasMultiDayResetMarker(e.text) { score += 40 }
+      if let m = e.ms {
+        let hours = (m - refMs) / 3600_000.0
+        if hours > 12 {
+          score += 30
+        } else if hours <= 6 {
+          score -= 30
+        }
+      }
+      return score
+    }
     var ak = a.kind
     var bk = b.kind
     if a.rawKind == nil || b.rawKind == nil || ak == bk {
-      let am = a.ms ?? .greatestFiniteMagnitude
-      let bm = b.ms ?? .greatestFiniteMagnitude
-      if am != bm {
-        ak = am <= bm ? "current" : "weekly"
-        bk = am <= bm ? "weekly" : "current"
+      let aIsCurrent: Bool
+      if let am = a.ms, let bm = b.ms, abs(am - bm) > 30 * 60_000 {
+        aIsCurrent = am < bm
       } else {
-        let aWk =
-          ((hasMultiDayResetMarker(a.text) ? 40 : 0) + (a.kind == "weekly" ? 20 : -20))
-          > ((hasMultiDayResetMarker(b.text) ? 40 : 0) + (b.kind == "weekly" ? 20 : -20))
-        ak = aWk ? "weekly" : "current"
-        bk = aWk ? "current" : "weekly"
+        aIsCurrent = weeklyScore(a) <= weeklyScore(b)
       }
+      ak = aIsCurrent ? "current" : "weekly"
+      bk = aIsCurrent ? "weekly" : "current"
     }
     return [
       QuotaItem(
@@ -661,11 +766,11 @@ enum ChromeProfileScanner {
 
 struct HostRecord: Codable, Sendable, Equatable {
   let connected: Bool, pid: Int32, profileDir: String?, socketPath: String, updatedAtMs: Double,
-    schemaVersion: Int
+    schemaVersion: Int, extVersion: String?
 
   init(
     connected: Bool = true, pid: Int32, profileDir: String?, socketPath: String,
-    updatedAtMs: Double, schemaVersion: Int = 5
+    updatedAtMs: Double, schemaVersion: Int = 5, extVersion: String? = nil
   ) {
     self.connected = connected
     self.pid = pid
@@ -674,10 +779,13 @@ struct HostRecord: Codable, Sendable, Equatable {
     self.schemaVersion = schemaVersion
     let t = profileDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     self.profileDir = (!t.isEmpty && BridgePaths.safeProfileKey(t) != nil) ? t : nil
+    let v = ChromeProfileScanner.redactEmail(extVersion).trimmingCharacters(
+      in: .whitespacesAndNewlines)
+    self.extVersion = v.isEmpty ? nil : String(v.prefix(32))
   }
 
   enum CodingKeys: String, CodingKey {
-    case connected, pid, profileDir, socketPath, updatedAtMs, schemaVersion
+    case connected, pid, profileDir, socketPath, updatedAtMs, schemaVersion, extVersion
   }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -687,7 +795,8 @@ struct HostRecord: Codable, Sendable, Equatable {
       profileDir: try c.decodeIfPresent(String.self, forKey: .profileDir),
       socketPath: try c.decode(String.self, forKey: .socketPath),
       updatedAtMs: try c.decodeIfPresent(Double.self, forKey: .updatedAtMs) ?? 0,
-      schemaVersion: try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 5)
+      schemaVersion: try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 5,
+      extVersion: try c.decodeIfPresent(String.self, forKey: .extVersion))
   }
 
   func encode(to encoder: Encoder) throws {
@@ -702,6 +811,7 @@ struct HostRecord: Codable, Sendable, Equatable {
     try c.encode(socketPath, forKey: .socketPath)
     try c.encode(updatedAtMs, forKey: .updatedAtMs)
     try c.encode(schemaVersion, forKey: .schemaVersion)
+    try c.encodeIfPresent(extVersion, forKey: .extVersion)
   }
 }
 
@@ -714,6 +824,7 @@ struct PendingBindPayload: Codable, Sendable, Equatable {
 }
 
 enum BridgePaths {
+  static let staleHostTTLMs: Double = 180_000
   nonisolated(unsafe) static var customStateDir: URL? = nil
 
   static var resolvedHomeDir: URL {
@@ -831,10 +942,9 @@ enum BridgePaths {
 
   @discardableResult
   static func writeSecureFileAtomic(data: Data, to dst: URL) -> Bool {
-    let fm = FileManager.default
     ensureSecureStateDirs()
     let parent = dst.deletingLastPathComponent()
-    try? fm.createDirectory(
+    try? FileManager.default.createDirectory(
       at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let tmp = parent.appendingPathComponent(
       ".\(dst.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.lowercased()).tmp"
@@ -881,6 +991,11 @@ enum BridgePaths {
     pid > 0 && (Darwin.kill(pid, 0) == 0 || errno == EPERM)
   }
 
+  static func isHostRecordAlive(_ rec: HostRecord, nowMs: Double) -> Bool {
+    rec.connected && isProcessAlive(rec.pid)
+      && !(rec.updatedAtMs > 0 && (nowMs - rec.updatedAtMs) > staleHostTTLMs)
+  }
+
   static func liveHosts(nowMs: Double = Date().timeIntervalSince1970 * 1000) -> [HostRecord] {
     let prefix = stateDir.standardizedFileURL.path + "/"
     let uid = Darwin.getuid()
@@ -893,8 +1008,7 @@ enum BridgePaths {
       var fst = stat()
       var sst = stat()
       guard Darwin.lstat(url.path, &fst) == 0, (fst.st_mode & S_IFMT) == S_IFREG, fst.st_uid == uid,
-        let rec = readJSON(HostRecord.self, from: url), rec.connected, isProcessAlive(rec.pid),
-        !(rec.updatedAtMs > 0 && (nowMs - rec.updatedAtMs) > 60_000)
+        let rec = readJSON(HostRecord.self, from: url), isHostRecordAlive(rec, nowMs: nowMs)
       else { return nil }
       let sock = URL(fileURLWithPath: rec.socketPath).standardizedFileURL.path
       guard sock.hasPrefix(prefix), Darwin.lstat(sock, &sst) == 0,
@@ -902,7 +1016,7 @@ enum BridgePaths {
       else { return nil }
       return HostRecord(
         connected: true, pid: rec.pid, profileDir: rec.profileDir, socketPath: sock,
-        updatedAtMs: rec.updatedAtMs)
+        updatedAtMs: rec.updatedAtMs, schemaVersion: rec.schemaVersion, extVersion: rec.extVersion)
     }.sorted { $0.updatedAtMs > $1.updatedAtMs }
   }
 
@@ -916,12 +1030,15 @@ enum BridgePaths {
 }
 
 enum UnixSocketClient {
+  static let defaultTimeoutSec = 25
+
   enum SocketError: Error, Equatable {
     case notAvailable, invalidPath, connectFailed, ioFailed, responseTooLarge
   }
 
   static func sendLine(
-    _ line: String, socketPath: String, allowedPrefix: String? = nil, timeoutSec: Int = 20
+    _ line: String, socketPath: String, allowedPrefix: String? = nil,
+    timeoutSec: Int = defaultTimeoutSec
   ) -> Result<String, SocketError> {
     let resolved = URL(fileURLWithPath: socketPath).standardizedFileURL.path
     guard resolved.hasPrefix(allowedPrefix ?? (BridgePaths.stateDir.standardizedFileURL.path + "/"))

@@ -1,13 +1,14 @@
-# Gemini 用量菜单栏（Gemini Usage MenuBar · v5.0.0）
+# Gemini 用量菜单栏（Gemini Usage MenuBar · v5.1.0）
 
 运行在 macOS 菜单栏的原生毛玻璃额度卡片，配合极简只读的浏览器扩展桥接，在本地安静展示 Gemini 网页版当前用量余量与重置时刻。
 
-## v5.0.0 核心特性
+## v5.1.0 核心特性
 
-- **纯 Swift 6 单体架构（零 Node.js、零外部运行时）**：菜单栏应用包 `GeminiUsageMenuBar.app` 与原生消息宿主进程均由纯 Swift 6 编译生成，彻底告别 Node.js 或任何第三方运行时依赖。
-- **零 Node.js 极简双层结构**：彻底移除 `bridge-host.mjs`、Shell 包装脚本与独立注册脚本，将宿主与菜单栏收归同一份纯 Swift 6 编译产物；所有账号切换与偏好设置统一收归原生 macOS 菜单栏，扩展弹窗仅保留连接状态指示灯与「检测连接」「立即同步」两枚诊断按钮。全仓按苹果官方格式规范（`swift-format` + 标准 2 空格缩进）保持高可读性，生产代码较 v4.4.0（8,810 行）净减 29% 至约 6,250 行。
+- **纯 Swift 6 纯净生产单体（零 Node.js、开发自检彻底解耦）**：菜单栏应用包 `GeminiUsageMenuBar.app` 与原生消息宿主进程均由纯 Swift 6 编译生成，零第三方运行时依赖；自检测试套件文件 `Sources/SelfTests.swift` 与编译条件开关 `DEV_TOOLS` 仅在开发自检模式下参与临时编译，正式应用包与宿主二进制保持 100% 纯净。
+- **Swift 单一归一化真相源与浏览器隐私防火墙**：浏览器解析脚本 `chrome-bridge/parser.js` 仅保留首道邮箱脱敏函数 `redactEmail()` 与轻量完全重复条去重，确保邮箱绝不跨出原生消息通道；窗口类型推断、多天重置打分、短周期纠偏、中文标签标准化与排序统一收归核心模型文件 `Sources/Core.swift` 的归一化方法 `QuotaItem.normalizeItems`。全仓统一按苹果官方格式化工具 `swift-format` 与标准 2 空格缩进排版，生产代码共 6,459 行（较 v4.4.0 的 8,810 行净减 27%）。
+- **精简握手协议与温和扩展版本提醒**：原生宿主状态信封收敛为扩展实际读取的最小字段集合，并通过扩展版本字段 `extVersion` 与语义版本号比较检测版本漂移；当已连接扩展版本低于应用主版本号 `CFBundleShortVersionString` 时，仅展示单行温和内联刷新提示，不阻断额度展示、不弹模态窗。
 - **基于 Chrome 配置的多账号隔离**：以每个独立的 Chrome 浏览器配置（Profile）作为天然隔离容器，按配置独立落盘快照文件 `~/.gemini-usage/snapshots/<safeKey>.json` 与分配置刷新锁；单配置自动关联，多配置支持一次性本地哈希令牌绑定与菜单栏一键切换，绝不申请身份邮箱权限，也不读取或导出任何邮箱地址、会话凭证与聊天内容。
-- **关窗零后台轮询、按需静默同步**：后台保活定时器仅维持本地原生消息通道连接，绝不在后台定时抓取网页。点开菜单栏卡片时按所设刷新间隔（默认 10 分钟，支持仅手动刷新）秒读本地快照或静默复用非活跃后台标签页（含 60 秒冷却与上游限流 180 秒退避保护），绝不干扰正在浏览的前台标签页。
+- **关窗零后台轮询与宽容冷启动梯度**：后台心跳周期放宽至 60 秒（配合 180 秒三倍存活冗余阈值），关窗期间绝不定时抓取网页；按需静默同步支持复用后台标签页 15 秒、新建后台标签页 17 秒、宿主在途超时 22 秒与本地套接字读取超时 25 秒的严格递增时间梯度（含 60 秒冷却与上游限流 180 秒退避保护），绝不干扰前台浏览。
 
 ## 3 步快速安装
 
@@ -19,31 +20,32 @@
 
 ### 安装步骤
 
-1. **编译应用并注册原生宿主**：在仓库根目录执行构建脚本 `./build.sh`，自动编译纯 Swift 6 菜单栏应用包 `GeminiUsageMenuBar.app` 并向 Google Chrome 注册原生消息宿主 `com.esmeralda.gemini_usage_bridge`。
+1. **编译纯净应用并注册原生宿主**：在仓库根目录执行构建脚本 `./build.sh`，自动编译纯 Swift 6 正式版菜单栏应用包 `GeminiUsageMenuBar.app` 并向 Google Chrome 注册原生消息宿主 `com.esmeralda.gemini_usage_bridge`。
    ```sh
    ./build.sh
    ```
-2. **加载只读浏览器扩展**：在目标 Google Chrome 配置窗口打开扩展管理页 `chrome://extensions`，开启右上角「开发者模式」，将仓库内的扩展桥接目录 `chrome-bridge` 拖入页面（固定扩展标识 `nnicicidikekpkldgibphoolhpaaegjg`）。
-3. **启动菜单栏应用**：确认对应 Chrome 配置已登录 Gemini 网页版 `https://gemini.google.com/usage`，启动菜单栏应用即可查看额度并在多配置间切换。
+2. **加载只读浏览器扩展**：在目标 Google Chrome 配置窗口打开扩展管理页 `chrome://extensions`，开启右上角「开发者模式」，将仓库内的扩展桥接目录 `chrome-bridge` 拖入页面（固定扩展标识 `nnicicidikekpkldgibphoolhpaaegjg`）。升级版本后在扩展管理页点击对应卡片的刷新按钮 `↻` 即可同步至最新扩展版本。
+3. **启动菜单栏应用**：确认对应 Chrome 配置已登录 Gemini 网页版用量地址 `https://gemini.google.com/usage`，启动菜单栏应用即可查看额度并在多配置间切换。
    ```sh
    open ./GeminiUsageMenuBar.app
    ```
 
 ## 本地自检与卸载
 
-### 自检与可选单元测试
+### 开发自检、离屏预览与可选解析器单元测试
 
-执行纯 Swift 内置自检参数 `--self-test`（零外部依赖）；若本机装有 Node.js，也可额外运行页面解析器回归测试脚本 `tests/parser-tests.mjs`（覆盖 `T01..T17` 真实页面结构与安全边界）：
+正式应用包默认不含自检与离屏预览代码；执行构建脚本自检参数 `./build.sh --test` 可在临时构建目录 `.build/` 编译带开发工具宏 `DEV_TOOLS` 的测试二进制并运行全套纯 Swift 自检（结束后自动清理，不污染正式应用包 `GeminiUsageMenuBar.app`），亦可通过预览渲染参数 `--render-preview` 输出双倍视网膜离屏预览图。若本机装有 Node.js，可额外运行页面解析器回归测试脚本 `tests/parser-tests.mjs`（覆盖 `T01..T17` 真实页面提取与隐私安全边界）：
 
 ```sh
-./GeminiUsageMenuBar.app/Contents/MacOS/GeminiUsageMenuBar --self-test
+./build.sh --test
+./build.sh --render-preview /tmp/gemini-usage-previews
 node tests/parser-tests.mjs
 ```
 
 ### 完整卸载（仅清理 Google Chrome 与本地状态）
 
 1. 退出菜单栏应用，并在 Google Chrome 扩展管理页 `chrome://extensions` 中移除「Gemini 额度静默桥」。
-2. 清理登录自启项、Google Chrome 原生消息宿主清单、本地状态目录 `~/.gemini-usage/` 与应用包 `GeminiUsageMenuBar.app`：
+2. 清理登录自启清单、Google Chrome 原生消息宿主清单、本地状态目录 `~/.gemini-usage/` 与应用包 `GeminiUsageMenuBar.app`：
 
 ```sh
 pkill -x GeminiUsageMenuBar 2>/dev/null || true

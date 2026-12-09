@@ -3,7 +3,7 @@ import SwiftUI
 
 typealias ViewState<Value> = SwiftUI.State<Value>
 
-// MARK: - Apple-Native Frosted-Glass SwiftUI Card (v5.0.0 · 300pt Baseline)
+// MARK: - Apple-Native Frosted-Glass SwiftUI Card (v5.1.0 · 300pt Baseline)
 
 struct GeminiSparkleShape: Shape {
   func path(in rect: CGRect) -> Path {
@@ -247,22 +247,26 @@ struct QuotaMeterRow: View {
 
 struct InlineNoticeCallout: View {
   let text: String
+  var gentle: Bool = false
+
   var body: some View {
     HStack(alignment: .center, spacing: 6) {
-      Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9.5, weight: .semibold))
-        .foregroundStyle(Color.orange.opacity(0.90))
-      Text(text).font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.84)).lineLimit(1)
-        .minimumScaleFactor(0.92).truncationMode(.tail)
+      Image(systemName: gentle ? "info.circle" : "exclamationmark.triangle.fill")
+        .font(.system(size: 9.5, weight: .semibold))
+        .foregroundStyle(gentle ? Color.secondary : Color.orange.opacity(0.90))
+      Text(text).font(.system(size: 11))
+        .foregroundStyle(gentle ? Color.secondary : Color.primary.opacity(0.84))
+        .lineLimit(1).minimumScaleFactor(0.88).truncationMode(.tail)
     }
-    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(
-      .vertical, 6.5
-    )
+    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
+    .padding(.vertical, gentle ? 5.5 : 6.5)
     .background(
-      RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.orange.opacity(0.09))
+      RoundedRectangle(cornerRadius: 8, style: .continuous).fill(
+        gentle ? Color.primary.opacity(0.05) : Color.orange.opacity(0.09))
     )
     .overlay(
       RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(
-        Color.orange.opacity(0.20), lineWidth: 0.5))
+        gentle ? Color.primary.opacity(0.10) : Color.orange.opacity(0.20), lineWidth: 0.5))
   }
 }
 
@@ -622,13 +626,21 @@ struct PopoverContentView: View {
       if !viewModel.snapshot.items.isEmpty {
         VStack(spacing: 14) {
           quotaRowsBlock
-          if let notice = viewModel.inlineNoticeText { InlineNoticeCallout(text: notice) }
+          if let notice = viewModel.inlineNoticeText {
+            InlineNoticeCallout(text: notice)
+          } else if let drift = viewModel.extensionDriftNoticeText {
+            InlineNoticeCallout(text: drift, gentle: true)
+          }
         }
         .padding(.horizontal, 16).padding(.vertical, 15)
       } else if !viewModel.snapshot.summaryLines.isEmpty {
         VStack(alignment: .leading, spacing: 11) {
           summaryRowsBlock
-          if let notice = viewModel.inlineNoticeText { InlineNoticeCallout(text: notice) }
+          if let notice = viewModel.inlineNoticeText {
+            InlineNoticeCallout(text: notice)
+          } else if let drift = viewModel.extensionDriftNoticeText {
+            InlineNoticeCallout(text: drift, gentle: true)
+          }
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
       } else {
@@ -656,6 +668,9 @@ struct PopoverContentView: View {
               .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(
                 horizontal: false, vertical: true
               ).frame(maxWidth: .infinity, alignment: .leading)
+            if let drift = viewModel.extensionDriftNoticeText {
+              InlineNoticeCallout(text: drift, gentle: true)
+            }
           }
         }
         .padding(.horizontal, 16).padding(.vertical, 15)
@@ -691,106 +706,109 @@ struct PopoverContentView: View {
   }
 }
 
-// MARK: - Headless Offscreen 2x Retina Preview Renderer (--render-preview <dir>)
+#if DEV_TOOLS
+  // MARK: - Headless Offscreen 2x Retina Preview Renderer (--render-preview <dir>)
 
-@MainActor
-enum OffscreenPreviewRenderer {
-  static func renderAll(to outputDirPath: String) throws {
-    let dirURL = URL(fileURLWithPath: outputDirPath, isDirectory: true)
-    try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-    let now = Date().timeIntervalSince1970 * 1000
-    let items = [
-      QuotaItem(
-        windowKind: "current", label: "当前用量", percent: 18, valueKind: "used", resetText: "",
-        resetAtMs: now + 5_000_000),
-      QuotaItem(
-        windowKind: "weekly", label: "每周用量", percent: 68, valueKind: "used", resetText: "",
-        resetAtMs: now + 310_000_000),
-    ]
-    let profiles = [
-      ChromeProfileInfo(
-        dir: "Default", displayName: "工作主号", extensionInstalled: true, isConnected: true),
-      ChromeProfileInfo(
-        dir: "Profile 1", displayName: "个人备用", extensionInstalled: true, isConnected: false),
-      ChromeProfileInfo(
-        dir: "Profile 2", displayName: "测试号", extensionInstalled: false, isConnected: false),
-    ]
-    func snap(_ tier: String, _ age: Double) -> UsageSnapshot {
-      UsageSnapshot(
-        status: "ok", updatedAtMs: now - age, lastAttemptAtMs: now - age, cooldownUntilMs: 0,
-        backoffUntilMs: 0, planTier: tier, items: items, summaryLines: [], errorCode: nil,
-        errorText: nil, source: "silent_tab")
+  @MainActor
+  enum OffscreenPreviewRenderer {
+    static func renderAll(to outputDirPath: String) throws {
+      let dirURL = URL(fileURLWithPath: outputDirPath, isDirectory: true)
+      try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+      let now = Date().timeIntervalSince1970 * 1000
+      let items = [
+        QuotaItem(
+          windowKind: "current", label: "当前用量", percent: 18, valueKind: "used", resetText: "",
+          resetAtMs: now + 5_000_000),
+        QuotaItem(
+          windowKind: "weekly", label: "每周用量", percent: 68, valueKind: "used", resetText: "",
+          resetAtMs: now + 310_000_000),
+      ]
+      let profiles = [
+        ChromeProfileInfo(
+          dir: "Default", displayName: "工作主号", extensionInstalled: true, isConnected: true),
+        ChromeProfileInfo(
+          dir: "Profile 1", displayName: "个人备用", extensionInstalled: true, isConnected: false),
+        ChromeProfileInfo(
+          dir: "Profile 2", displayName: "测试号", extensionInstalled: false, isConnected: false),
+      ]
+      func snap(_ tier: String, _ age: Double) -> UsageSnapshot {
+        UsageSnapshot(
+          status: "ok", updatedAtMs: now - age, lastAttemptAtMs: now - age, cooldownUntilMs: 0,
+          backoffUntilMs: 0, planTier: tier, items: items, summaryLines: [], errorCode: nil,
+          errorText: nil, source: "silent_tab")
+      }
+      let cases: [(name: String, dark: Bool, rules: Bool, vm: UsageViewModel)] = [
+        (
+          "light-normal.png", false, false,
+          UsageViewModel(
+            previewSnapshot: snap("ULTRA", 15_000), previewProfiles: profiles,
+            previewConnected: true, previewNowMs: now)
+        ),
+        (
+          "dark-chrome-closed-cached.png", true, false,
+          UsageViewModel(
+            previewSnapshot: snap("PRO", 300_000),
+            previewConfig: SharedConfig(activeProfileDir: "Profile 1"), previewProfiles: profiles,
+            previewConnected: false, previewNowMs: now)
+        ),
+        (
+          "dark-extension-missing.png", true, false,
+          UsageViewModel(
+            previewSnapshot: .empty, previewConfig: SharedConfig(activeProfileDir: "Profile 2"),
+            previewProfiles: profiles, previewConnected: false, previewNowMs: now)
+        ),
+        (
+          "dark-rules-view.png", true, true,
+          UsageViewModel(
+            previewSnapshot: snap("ULTRA", 120_000), previewProfiles: profiles,
+            previewConnected: true, previewNowMs: now)
+        ),
+      ]
+      for c in cases {
+        let framed = ZStack {
+          (c.dark
+            ? Color(red: 0.11, green: 0.115, blue: 0.13)
+            : Color(red: 0.94, green: 0.945, blue: 0.96))
+          PopoverContentView(
+            viewModel: c.vm, initialShowingRules: c.rules, onOpenSettingsMenu: { _ in }
+          )
+          .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(
+              c.dark
+                ? Color(red: 0.165, green: 0.172, blue: 0.19)
+                : Color(red: 0.988, green: 0.99, blue: 0.995))
+          )
+          .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
+              c.dark ? .white.opacity(0.12) : .black.opacity(0.09), lineWidth: 0.5)
+          )
+          .shadow(color: .black.opacity(c.dark ? 0.42 : 0.12), radius: 14, y: 6).padding(20)
+        }
+        .environment(\.colorScheme, c.dark ? .dark : .light)
+        let hv = NSHostingView(rootView: framed)
+        hv.appearance = NSAppearance(named: c.dark ? .darkAqua : .aqua)
+        let sz = hv.fittingSize
+        hv.frame = NSRect(origin: .zero, size: sz)
+        hv.layoutSubtreeIfNeeded()
+        guard
+          let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: max(1, Int(ceil(sz.width * 2))),
+            pixelsHigh: max(1, Int(ceil(sz.height * 2))), bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
+            bitsPerPixel: 0)
+        else { continue }
+        rep.size = sz
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+          NSGraphicsContext.current = ctx
+          hv.displayIgnoringOpacity(hv.bounds, in: ctx)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        if let png = rep.representation(using: .png, properties: [:]) {
+          try png.write(to: dirURL.appendingPathComponent(c.name), options: .atomic)
+        }
+      }
+      print("RENDER_PREVIEW: OK (\(cases.count) files -> \(dirURL.path))")
     }
-    let cases: [(name: String, dark: Bool, rules: Bool, vm: UsageViewModel)] = [
-      (
-        "light-normal.png", false, false,
-        UsageViewModel(
-          previewSnapshot: snap("ULTRA", 15_000), previewProfiles: profiles, previewConnected: true,
-          previewNowMs: now)
-      ),
-      (
-        "dark-chrome-closed-cached.png", true, false,
-        UsageViewModel(
-          previewSnapshot: snap("PRO", 300_000),
-          previewConfig: SharedConfig(activeProfileDir: "Profile 1"), previewProfiles: profiles,
-          previewConnected: false, previewNowMs: now)
-      ),
-      (
-        "dark-extension-missing.png", true, false,
-        UsageViewModel(
-          previewSnapshot: .empty, previewConfig: SharedConfig(activeProfileDir: "Profile 2"),
-          previewProfiles: profiles, previewConnected: false, previewNowMs: now)
-      ),
-      (
-        "dark-rules-view.png", true, true,
-        UsageViewModel(
-          previewSnapshot: snap("ULTRA", 120_000), previewProfiles: profiles,
-          previewConnected: true, previewNowMs: now)
-      ),
-    ]
-    for c in cases {
-      let framed = ZStack {
-        (c.dark
-          ? Color(red: 0.11, green: 0.115, blue: 0.13) : Color(red: 0.94, green: 0.945, blue: 0.96))
-        PopoverContentView(
-          viewModel: c.vm, initialShowingRules: c.rules, onOpenSettingsMenu: { _ in }
-        )
-        .background(
-          RoundedRectangle(cornerRadius: 12, style: .continuous).fill(
-            c.dark
-              ? Color(red: 0.165, green: 0.172, blue: 0.19)
-              : Color(red: 0.988, green: 0.99, blue: 0.995))
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
-            c.dark ? .white.opacity(0.12) : .black.opacity(0.09), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(c.dark ? 0.42 : 0.12), radius: 14, y: 6).padding(20)
-      }
-      .environment(\.colorScheme, c.dark ? .dark : .light)
-      let hv = NSHostingView(rootView: framed)
-      hv.appearance = NSAppearance(named: c.dark ? .darkAqua : .aqua)
-      let sz = hv.fittingSize
-      hv.frame = NSRect(origin: .zero, size: sz)
-      hv.layoutSubtreeIfNeeded()
-      guard
-        let rep = NSBitmapImageRep(
-          bitmapDataPlanes: nil, pixelsWide: max(1, Int(ceil(sz.width * 2))),
-          pixelsHigh: max(1, Int(ceil(sz.height * 2))), bitsPerSample: 8, samplesPerPixel: 4,
-          hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
-          bitsPerPixel: 0)
-      else { continue }
-      rep.size = sz
-      NSGraphicsContext.saveGraphicsState()
-      if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
-        NSGraphicsContext.current = ctx
-        hv.displayIgnoringOpacity(hv.bounds, in: ctx)
-      }
-      NSGraphicsContext.restoreGraphicsState()
-      if let png = rep.representation(using: .png, properties: [:]) {
-        try png.write(to: dirURL.appendingPathComponent(c.name), options: .atomic)
-      }
-    }
-    print("RENDER_PREVIEW: OK (\(cases.count) files -> \(dirURL.path))")
   }
-}
+#endif

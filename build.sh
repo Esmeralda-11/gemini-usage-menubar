@@ -7,9 +7,33 @@ DISPLAY_NAME="Gemini 用量"
 BUNDLE_ID="com.esmeralda.gemini-usage-menubar"
 HOST_NAME="com.esmeralda.gemini_usage_bridge"
 EXT_ID="nnicicidikekpkldgibphoolhpaaegjg"
-VERSION="5.0.0"
-BUILD_NUMBER="50"
+VERSION="5.1.0"
+BUILD_NUMBER="51"
 ARCH="$(uname -m)"
+
+RUN_TEST=0
+PREVIEW_DIR=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --test)
+      RUN_TEST=1
+      shift
+      ;;
+    --render-preview)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "Error: --render-preview requires an output directory argument." >&2
+        exit 1
+      fi
+      PREVIEW_DIR="$2"
+      shift 2
+      ;;
+    *)
+      echo "Usage: $0 [--test] [--render-preview <output_dir>]" >&2
+      exit 1
+      ;;
+  esac
+done
 
 case "$ARCH" in
   arm64|x86_64) ;;
@@ -25,6 +49,29 @@ SWIFT_MAJOR="$(printf '%s\n' "$SWIFT_VER_LINE" | sed -nE 's/.*Swift version ([0-
 if [ -z "$SWIFT_MAJOR" ] || [ "$SWIFT_MAJOR" -lt 6 ]; then
   echo "Error: Swift 6.0+ (Xcode 16+ Command Line Tools) is required, found: ${SWIFT_VER_LINE:-unknown}" >&2
   exit 1
+fi
+
+if [ "$RUN_TEST" -eq 1 ] || [ -n "$PREVIEW_DIR" ]; then
+  DEV_BUILD_DIR="$ROOT_DIR/.build"
+  DEV_BIN="$DEV_BUILD_DIR/${APP_NAME}-dev"
+  rm -rf "$DEV_BUILD_DIR"
+  mkdir -p "$DEV_BUILD_DIR"
+  trap 'rm -rf "$DEV_BUILD_DIR"' EXIT
+
+  echo "[DEV] Compiling temporary DEV_TOOLS binary (${ARCH})..."
+  swiftc -swift-version 6 -warnings-as-errors -DDEV_TOOLS -target "${ARCH}-apple-macosx14.0" \
+    -framework AppKit -framework SwiftUI \
+    "$ROOT_DIR"/Sources/*.swift -o "$DEV_BIN"
+
+  if [ "$RUN_TEST" -eq 1 ]; then
+    echo "[DEV] Running pure-Swift self-tests (--self-test)..."
+    "$DEV_BIN" --self-test
+  fi
+  if [ -n "$PREVIEW_DIR" ]; then
+    echo "[DEV] Rendering offscreen Retina previews (--render-preview $PREVIEW_DIR)..."
+    "$DEV_BIN" --render-preview "$PREVIEW_DIR"
+  fi
+  exit 0
 fi
 
 APP_BUNDLE="$ROOT_DIR/${APP_NAME}.app"
@@ -60,10 +107,15 @@ try fileData.write(to: out, options: .atomic)
 SWIFT_ICNS
 fi
 
-echo "[2/5] Compiling pure-Swift 6 app & Native Messaging host (${ARCH})..."
-swiftc -swift-version 6 -O -target "${ARCH}-apple-macosx14.0" \
+echo "[2/5] Compiling pure-Swift 6 production app & Native Messaging host (${ARCH})..."
+swiftc -swift-version 6 -warnings-as-errors -O -target "${ARCH}-apple-macosx14.0" \
   -framework AppKit -framework SwiftUI \
-  "$ROOT_DIR"/Sources/*.swift -o "$MACOS_DIR/$APP_NAME"
+  "$ROOT_DIR/Sources/App.swift" \
+  "$ROOT_DIR/Sources/Core.swift" \
+  "$ROOT_DIR/Sources/NativeHost.swift" \
+  "$ROOT_DIR/Sources/PopoverView.swift" \
+  "$ROOT_DIR/Sources/main.swift" \
+  -o "$MACOS_DIR/$APP_NAME"
 
 echo "[3/5] Writing Info.plist (v${VERSION}, build ${BUILD_NUMBER}) & bundling chrome-bridge..."
 cp -R "$ROOT_DIR/chrome-bridge" "$RES_DIR/chrome-bridge"

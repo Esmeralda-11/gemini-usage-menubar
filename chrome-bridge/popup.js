@@ -58,7 +58,7 @@ syncBtn.addEventListener('click', () => {
       chrome.runtime.sendMessage({ type: 'popup_status' }, (status) => {
         if (status) render(status);
         ticks += 1;
-        if (ticks >= 25 || (status && !status.inFlight && !status.fetchInProgress)) {
+        if (ticks >= 40 || (status && !status.inFlight && !status.fetchInProgress)) {
           clearInterval(pollTimer);
         }
       });

@@ -38,7 +38,6 @@
   const ALLOW_SUM_RE = /(当前用量|每周用量|每周限额|额度|用量|上限|限额|剩余|已使用|已用|重置|usage|limit|quota|remaining|reset)/i;
   const SUBST_SUM_RE = /(\d|已达|上限已满|重置于|后重置|remaining|used|resets?\s+(?:in|at|on)|limit\s+reached)/i;
   const UPSTREAM_ERR_RE = /(出了点问题|something went wrong|try again later|请稍后重试|请重试)/i;
-  const MULTIDAY_RE = /(\d{1,2}\s*月\s*\d{1,2}|\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|(?:周|星期)[日天一二三四五六]|\b(Sun|Mon|Tue|Wed|Thu|Fri|Sat)[a-z]*\b|\d+\s*(?:天|d(?:ays?)?))/i;
 
   function redactEmail(str) {
     return String(str || '')
@@ -410,77 +409,47 @@
     return null;
   }
 
-  function normalizeUsageItems(rawItems, nowMs = Date.now()) {
+  // Lightweight exact-duplicate deduplication & email redaction only;
+  // all window inference, <6h correction, multi-day scoring, label normalization & sorting live in Swift QuotaItem.normalizeItems.
+  function dedupeRawItems(rawItems) {
     if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
-    const cleaned = [];
-    const seen = new Set();
+    const out = [];
+    const seen = new Map();
 
     for (const raw of rawItems) {
       if (!raw || typeof raw !== 'object' || !Number.isFinite(Number(raw.percent))) continue;
+      const windowKind =
+        raw.windowKind === 'weekly' || raw.windowKind === 'current' ? raw.windowKind : null;
       const percent = Math.min(100, Math.max(0, Math.round(Number(raw.percent))));
       const valueKind = raw.valueKind === 'remaining' ? 'remaining' : 'used';
       const resetText = redactEmail(raw.resetText || '').slice(0, 80);
       const resetAtMs =
         typeof raw.resetAtMs === 'number' && Number.isFinite(raw.resetAtMs) && raw.resetAtMs > 0
           ? raw.resetAtMs
-          : parseResetAtMs(resetText, nowMs);
+          : null;
 
-      const dedupKey = `${percent}|${valueKind}|${resetText}|${resetAtMs ? Math.round(resetAtMs / 60_000) : 'none'}`;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
+      const metricKey = `${percent}|${valueKind}|${resetText}|${resetAtMs ? Math.round(resetAtMs / 60_000) : 'none'}`;
+      const prevKinds = seen.get(metricKey);
+      if (prevKinds) {
+        if (prevKinds.has('') || !windowKind || prevKinds.has(windowKind)) {
+          continue;
+        }
+        prevKinds.add(windowKind);
+      } else {
+        seen.set(metricKey, new Set([windowKind || '']));
+      }
 
-      cleaned.push({
-        windowKind: raw.windowKind === 'weekly' || raw.windowKind === 'current' ? raw.windowKind : null,
+      out.push({
+        windowKind,
+        headingExplicit: Boolean(raw.headingExplicit),
         percent,
         valueKind,
         resetText,
         resetAtMs,
-        _exp: Boolean(raw._headingExplicit),
       });
     }
 
-    if (cleaned.length === 0) return [];
-
-    const formatItem = (it) => ({
-      windowKind: it.windowKind,
-      label: it.windowKind === 'weekly' ? '每周用量' : '当前用量',
-      percent: it.percent,
-      valueKind: it.valueKind,
-      resetText: it.resetText,
-      resetAtMs: it.resetAtMs,
-    });
-
-    if (cleaned.length === 1) {
-      const only = cleaned[0];
-      const isShort = only.resetAtMs !== null && only.resetAtMs - nowMs <= 6 * 3600_000 && !MULTIDAY_RE.test(only.resetText);
-      if (!only.windowKind || (!only._exp && only.windowKind === 'weekly' && isShort)) {
-        only.windowKind = isShort ? 'current' : only.windowKind || 'current';
-      }
-      return [formatItem(only)];
-    }
-
-    const [a, b] = cleaned;
-    const weeklyScore = (it) => {
-      let score = it._exp ? (it.windowKind === 'weekly' ? 100 : -100) : 0;
-      if (MULTIDAY_RE.test(it.resetText)) score += 40;
-      if (it.resetAtMs) {
-        const hours = (it.resetAtMs - nowMs) / 3600_000;
-        if (hours > 12) score += 30;
-        else if (hours <= 6) score -= 30;
-      }
-      return score;
-    };
-
-    if (!a.windowKind || !b.windowKind || a.windowKind === b.windowKind) {
-      const aIsCurrent =
-        a.resetAtMs && b.resetAtMs && Math.abs(a.resetAtMs - b.resetAtMs) > 30 * 60_000
-          ? a.resetAtMs < b.resetAtMs
-          : weeklyScore(a) <= weeklyScore(b);
-      a.windowKind = aIsCurrent ? 'current' : 'weekly';
-      b.windowKind = aIsCurrent ? 'weekly' : 'current';
-    }
-
-    return a.windowKind === 'current' ? [formatItem(a), formatItem(b)] : [formatItem(b), formatItem(a)];
+    return out;
   }
 
   function classifyHeading(line) {
@@ -589,7 +558,7 @@
 
       raw.push({
         windowKind: headings[h].kind,
-        _headingExplicit: true,
+        headingExplicit: true,
         percent: percents[p],
         valueKind: inferKind(lines, p, low, Math.max(high, p + 1 < nextH ? p + 1 : high)),
         resetText: resetMatch.resetText,
@@ -627,7 +596,7 @@
 
       raw.push({
         windowKind: null,
-        _headingExplicit: false,
+        headingExplicit: false,
         percent: percents[p],
         valueKind: inferKind(lines, p, low, high),
         resetText: resetAtMs !== null ? resetMatch.resetText : '',
@@ -635,7 +604,7 @@
       });
     }
 
-    return normalizeUsageItems(raw, nowMs);
+    return dedupeRawItems(raw);
   }
 
   function extractCard(bar, host, card, doc, nowMs) {
@@ -730,7 +699,7 @@
 
     return {
       windowKind: kind,
-      _headingExplicit: Boolean(kind),
+      headingExplicit: Boolean(kind),
       percent: pct,
       valueKind,
       resetText,
@@ -884,14 +853,17 @@
       if (cardData) barItems.push(cardData);
     }
 
-    let items = normalizeUsageItems(barItems, nowMs);
+    let items = dedupeRawItems(barItems);
     const pools = bodyLines !== regionLines && bodyLines.length > 0 ? [regionLines, bodyLines] : [regionLines];
     for (const pool of pools) {
       if (items.length >= 2) break;
       const extra = extractFromLines(pool, nowMs);
       if (extra.length > 0) {
-        const seenKinds = new Set(items.map((x) => x.windowKind));
-        items = normalizeUsageItems([...items, ...extra.filter((t) => !seenKinds.has(t.windowKind))], nowMs);
+        const seenKinds = new Set(items.map((x) => x.windowKind).filter(Boolean));
+        items = dedupeRawItems([
+          ...items,
+          ...extra.filter((t) => !t.windowKind || !seenKinds.has(t.windowKind)),
+        ]);
       }
     }
 
@@ -952,7 +924,6 @@
 
   const api = {
     extractUsageFromDOM,
-    normalizeUsageItems,
     redactEmail,
     parseResetAtMs,
     validateUsageUrl,

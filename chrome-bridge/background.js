@@ -2,6 +2,8 @@ const HOST_NAME = 'com.esmeralda.gemini_usage_bridge';
 const KEEPALIVE_ALARM = 'gemini_usage_keepalive';
 const CANONICAL_USAGE_URL = 'https://gemini.google.com/usage';
 const STORAGE_KEY = 'boundProfileDir';
+const REUSE_TAB_TIMEOUT_MS = 15000;
+const COLD_TAB_TIMEOUT_MS = 17000;
 
 const CANONICAL_TAB_PATH_RE = /^(?:\/u\/0)?\/usage$/;
 const VALID_USAGE_PATH_RE = /^(?:\/u\/\d+)?\/usage$/;
@@ -24,6 +26,14 @@ const pendingReqs = new Map();
 const fallbackResolvers = new Set();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function getExtVersion() {
+  try {
+    return chrome.runtime.getManifest().version || '';
+  } catch {
+    return '';
+  }
+}
 
 const storageReady = chrome.storage.local
   .get([STORAGE_KEY])
@@ -184,6 +194,7 @@ function connectNativeHost() {
         port.postMessage({
           type: 'hello',
           profileDir: boundProfileDir || storedDir || null,
+          extVersion: getExtVersion(),
           ts: Date.now(),
         });
       } catch {}
@@ -239,6 +250,7 @@ async function probeHost(manualForce = false) {
         port.postMessage({
           type: 'ping',
           profileDir: boundProfileDir,
+          extVersion: getExtVersion(),
           reqId,
           ts: Date.now(),
         });
@@ -280,7 +292,7 @@ function sendUsageResult(res) {
   });
 }
 
-async function pollTab(tabId, maxMs = 13000, staleNonce = '') {
+async function pollTab(tabId, maxMs = REUSE_TAB_TIMEOUT_MS, staleNonce = '') {
   const runExtractor = (nonce) => {
     if (nonce && globalThis.__geminiUsageStaleNonce === nonce) {
       return { ready: false, reason: 'waiting_reload' };
@@ -391,7 +403,7 @@ async function pollTab(tabId, maxMs = 13000, staleNonce = '') {
   return {
     ok: false,
     errorCode: isLoading ? 'spa_loading_timeout' : 'parse_timeout',
-    errorText: isLoading ? '用量页加载超时' : '未检测到额度数字，请确认已登录',
+    errorText: isLoading ? '后台页面加载较慢，稍后重试或点原页查看' : '未检测到额度数字，请确认已登录',
     ...(lastDiag ? { diag: lastDiag } : {}),
   };
 }
@@ -441,7 +453,7 @@ async function handleFetchUsage() {
         activeSilentTabId = reusableTab.id;
         await chrome.tabs.reload(reusableTab.id);
         await sleep(180);
-        const result = await pollTab(reusableTab.id, 12500, nonce);
+        const result = await pollTab(reusableTab.id, REUSE_TAB_TIMEOUT_MS, nonce);
         sendUsageResult({ ...result, source: 'silent_tab' });
         return;
       }
@@ -467,7 +479,7 @@ async function handleFetchUsage() {
     createdTabId = tab.id ?? null;
     activeSilentTabId = createdTabId;
 
-    const result = await pollTab(createdTabId, 13500);
+    const result = await pollTab(createdTabId, COLD_TAB_TIMEOUT_MS);
     sendUsageResult({ ...result, source: 'silent_tab' });
   } catch (err) {
     const noWin = diagReason(err) === 'no_browser_window';

@@ -59,16 +59,25 @@ enum TimeFormatterHelper {
 
 @MainActor
 final class UsageViewModel: ObservableObject {
+  static let fallbackAppVersion = "5.1.0"
+  static var bundleShortVersion: String {
+    let raw =
+      (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return raw.isEmpty ? fallbackAppVersion : raw
+  }
   static let blockerErrorCodes: Set<String> = [
     "auth_required", "no_browser_window", "redirected_away", "script_inject_failed", "invalid_url",
   ]
   static let pendingAutoSyncTTLMs: Double = 65_000
 
+  let appShortVersion: String
   @Published var config: SharedConfig = .default
   @Published var profiles: [ChromeProfileInfo] = []
   @Published var activeProfile: ChromeProfileInfo? = nil
   @Published var snapshot: UsageSnapshot = .empty
   @Published var bridgeConnected = false
+  @Published var connectedExtVersion: String? = nil
   @Published var isRefreshing = false
   @Published var showingRulesSheet = false
   @Published var nowMs: Double = Date().timeIntervalSince1970 * 1000
@@ -93,9 +102,11 @@ final class UsageViewModel: ObservableObject {
   init(
     previewSnapshot: UsageSnapshot? = nil, previewConfig: SharedConfig? = nil,
     previewProfiles: [ChromeProfileInfo]? = nil, previewConnected: Bool = true,
-    previewRefreshing: Bool = false, previewNowMs: Double? = nil
+    previewRefreshing: Bool = false, previewNowMs: Double? = nil,
+    previewExtVersion: String? = nil, previewAppVersion: String? = nil
   ) {
     self.chromeBaseDir = ChromeProfileScanner.defaultChromeBaseDir
+    self.appShortVersion = previewAppVersion ?? Self.bundleShortVersion
     if let previewSnapshot {
       let t = previewNowMs ?? (Date().timeIntervalSince1970 * 1000)
       let cfg = previewConfig ?? .default
@@ -103,6 +114,7 @@ final class UsageViewModel: ObservableObject {
       self.config = cfg
       self.snapshot = previewSnapshot.sanitized(nowMs: t)
       self.bridgeConnected = previewConnected
+      self.connectedExtVersion = previewExtVersion
       self.isRefreshing = previewRefreshing
       self.nowMs = t
       if let previewProfiles {
@@ -127,6 +139,7 @@ final class UsageViewModel: ObservableObject {
 
   init(chromeBaseDir: URL, enableWatchers: Bool = false) {
     self.chromeBaseDir = chromeBaseDir
+    self.appShortVersion = Self.bundleShortVersion
     self.previewMode = false
     BridgePaths.ensureSecureStateDirs()
     self.config = SharedConfigStore.shared.load()
@@ -161,6 +174,14 @@ final class UsageViewModel: ObservableObject {
       && (snapshot.errorCode.map(Self.blockerErrorCodes.contains) ?? false)
   }
   var hasTransientError: Bool { bridgeConnected && isErrorSnapshot && !hasUserBlockerError }
+
+  var hasExtensionVersionDrift: Bool {
+    guard bridgeConnected, let extVer = connectedExtVersion else { return false }
+    return SemanticVersion.isOlder(extVer, than: appShortVersion)
+  }
+  var extensionDriftNoticeText: String? {
+    hasExtensionVersionDrift ? "扩展仍为旧版，请在 Chrome 扩展页点 ↻ 刷新" : nil
+  }
 
   var cooldownProgress: Double {
     guard cooldownRemainingSec > 0 else { return 0 }
@@ -202,8 +223,11 @@ final class UsageViewModel: ObservableObject {
   }
 
   var emptyTransientHintText: String? {
-    (!isRefreshing && bridgeConnected && !snapshot.hasData && hasTransientError)
-      ? "暂未同步到额度，可点右上角重试或查看原页" : nil
+    guard !isRefreshing, bridgeConnected, !snapshot.hasData, hasTransientError else { return nil }
+    if snapshot.errorCode == "spa_loading_timeout" {
+      return "后台页面加载较慢，稍后重试或点原页查看"
+    }
+    return "暂未同步到额度，可点右上角重试或查看原页"
   }
 
   private var syncedText: String {
@@ -251,9 +275,13 @@ final class UsageViewModel: ObservableObject {
       return a60.isEmpty ? blocker : "上次成功同步于 \(a60) · \(blocker)"
     }
     if hasTransientError {
+      if snapshot.errorCode == "spa_loading_timeout" {
+        let slowHint = "后台页面加载较慢，稍后重试或点原页查看"
+        return a60.isEmpty ? slowHint : "上次成功同步于 \(a60) · \(slowHint)"
+      }
       let brief: String =
         switch snapshot.errorCode {
-        case "parse_timeout", "spa_loading_timeout", "timeout": "刚才尝试同步超时"
+        case "parse_timeout", "timeout": "刚才尝试同步超时"
         case "upstream_error", "rate_limited": "刚才页面暂时限流"
         case "network_error": "刚才网络连接波动"
         case "extension_error", "tab_closed": "刚才后台标签页同步中断"
@@ -398,7 +426,9 @@ final class UsageViewModel: ObservableObject {
     }
 
     let activeDir = config.activeProfileDir
-    let connected = hosts.contains { $0.profileDir == activeDir }
+    let activeHost = hosts.first { $0.profileDir == activeDir }
+    let connected = activeHost != nil
+    let liveExtVer = activeHost?.extVersion
     let resolved =
       scanned.first { $0.dir == activeDir }
       ?? ChromeProfileInfo(
@@ -410,6 +440,10 @@ final class UsageViewModel: ObservableObject {
     }
     if connected != bridgeConnected {
       bridgeConnected = connected
+      changed = true
+    }
+    if liveExtVer != connectedExtVersion {
+      connectedExtVersion = liveExtVer
       changed = true
     }
     let activeRef = inFlightProfileDirs.contains(activeDir)
@@ -443,6 +477,7 @@ final class UsageViewModel: ObservableObject {
     if previewMode {
       activeProfile = profiles.first { $0.dir == dir }
       bridgeConnected = activeProfile?.isConnected ?? false
+      if !bridgeConnected { connectedExtVersion = nil }
       onMenuBarNeedsUpdate?()
       return
     }
@@ -520,7 +555,8 @@ final class UsageViewModel: ObservableObject {
     isRefreshing = true
     onMenuBarNeedsUpdate?()
     ioQueue.async { [weak self] in
-      _ = UnixSocketClient.sendLine(#"{"cmd":"refresh"}"#, socketPath: sock, timeoutSec: 20)
+      _ = UnixSocketClient.sendLine(
+        #"{"cmd":"refresh"}"#, socketPath: sock, timeoutSec: UnixSocketClient.defaultTimeoutSec)
       Task { @MainActor [weak self] in
         guard let self else { return }
         self.inFlightProfileDirs.remove(activeDir)
@@ -1071,23 +1107,25 @@ enum AppEntryPoint {
     if let idx = args.firstIndex(of: "--probe-host"), idx + 1 < args.count {
       Darwin.exit(NativeHost.probeHost(executablePath: args[idx + 1]) ? 0 : 1)
     }
-    if args.contains("--self-test") {
-      MainActor.assumeIsolated { runSwiftSelfTests() }
-      Darwin.exit(0)
-    }
-    if let idx = args.firstIndex(of: "--render-preview"), idx + 1 < args.count {
-      let out = args[idx + 1]
-      MainActor.assumeIsolated {
-        NSApplication.shared.setActivationPolicy(.prohibited)
-        do {
-          try OffscreenPreviewRenderer.renderAll(to: out)
-          Darwin.exit(0)
-        } catch {
-          fputs("RENDER_PREVIEW_ERROR: \(error)\n", stderr)
-          Darwin.exit(1)
+    #if DEV_TOOLS
+      if args.contains("--self-test") {
+        MainActor.assumeIsolated { runSwiftSelfTests() }
+        Darwin.exit(0)
+      }
+      if let idx = args.firstIndex(of: "--render-preview"), idx + 1 < args.count {
+        let out = args[idx + 1]
+        MainActor.assumeIsolated {
+          NSApplication.shared.setActivationPolicy(.prohibited)
+          do {
+            try OffscreenPreviewRenderer.renderAll(to: out)
+            Darwin.exit(0)
+          } catch {
+            fputs("RENDER_PREVIEW_ERROR: \(error)\n", stderr)
+            Darwin.exit(1)
+          }
         }
       }
-    }
+    #endif
     MainActor.assumeIsolated {
       let app = NSApplication.shared
       let d = AppDelegate()

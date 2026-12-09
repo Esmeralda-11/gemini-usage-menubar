@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// MARK: - Comprehensive Pure-Swift Self-Tests + Live Subprocess NativeHost E2E (--self-test · v5.0.0)
+// MARK: - Comprehensive Pure-Swift Self-Tests + Live Subprocess NativeHost E2E (--self-test · v5.1.0)
 
 @MainActor
 func runSwiftSelfTests() {
@@ -25,7 +25,7 @@ func runSwiftSelfTests() {
     try? fm.removeItem(at: tempRoot)
   }
 
-  // 1. Snapshot mathematical invariants & email redaction
+  // 1. Unified Swift normalization single-source-of-truth & privacy redaction invariants
   let dupSnap = UsageSnapshot(
     schemaVersion: 3, status: "ok", updatedAtMs: now, lastAttemptAtMs: now,
     cooldownUntilMs: 0, backoffUntilMs: 0, accountPath: "/usage", planTier: "ULTRA",
@@ -47,30 +47,149 @@ func runSwiftSelfTests() {
     "Expected strict email redaction")
   precondition(dupSnap.summaryLines.isEmpty, "Expected summaryLines stripped when items exist")
 
+  // Migrated T06: non-explicit identical weekly <6h -> deduplicated & repaired to current
+  let nonExplicitDup = QuotaItem.normalizeItems(
+    [
+      QuotaItem(
+        windowKind: "weekly", percent: 3, valueKind: "used", resetText: "重置时间：15:42",
+        resetAtMs: now + 3 * 3600_000, headingExplicit: false),
+      QuotaItem(
+        windowKind: "weekly", percent: 3, valueKind: "used", resetText: "重置时间：15:42",
+        resetAtMs: now + 3 * 3600_000, headingExplicit: false),
+    ],
+    refMs: now
+  )
+  precondition(
+    nonExplicitDup.count == 1 && nonExplicitDup[0].canonicalKind == "current"
+      && nonExplicitDup[0].label == "当前用量")
+
+  // Migrated T07: explicit single "每周用量" card in final 3h MUST stay weekly across wire & disk round-trip
+  let explicitWeeklyWire = QuotaItem.normalizeItems(
+    [
+      QuotaItem(
+        windowKind: "weekly", label: "", percent: 85, valueKind: "used",
+        resetText: "重置时间：15:42", resetAtMs: now + 3 * 3600_000, headingExplicit: true)
+    ],
+    refMs: now
+  )
+  precondition(
+    explicitWeeklyWire.count == 1 && explicitWeeklyWire[0].canonicalKind == "weekly"
+      && explicitWeeklyWire[0].label == "每周用量",
+    "Explicit single weekly card in last 3h must NOT be rewritten to current")
+  let persistedWeeklyData = try! JSONEncoder().encode(
+    UsageSnapshot(
+      schemaVersion: 5, status: "ok", updatedAtMs: now, lastAttemptAtMs: now,
+      cooldownUntilMs: 0, backoffUntilMs: 0, planTier: "ULTRA", items: explicitWeeklyWire,
+      summaryLines: [], errorCode: nil, errorText: nil, source: "silent_tab"))
+  let reloadedWeekly = try! JSONDecoder().decode(UsageSnapshot.self, from: persistedWeeklyData)
+    .sanitized(nowMs: now)
+  precondition(
+    reloadedWeekly.items.count == 1 && reloadedWeekly.items[0].canonicalKind == "weekly",
+    "Persisted v5 single weekly card in last 3h must remain weekly on reload")
+  let encodedQuotaJSON =
+    String(data: try! JSONEncoder().encode(explicitWeeklyWire[0]), encoding: .utf8) ?? ""
+  precondition(
+    !encodedQuotaJSON.contains("headingExplicit"),
+    "On-disk QuotaItem schema must not leak transient wire flag headingExplicit")
+
+  // Multi-day marker detection (bilingual dates, weekdays, day counts vs single-day clock/hours)
+  for multi in [
+    "重置时间：12月9日2:42", "5 月 10 日重置", "Resets Dec 9", "Resets December 10, 6:00 AM",
+    "周一 06:00 重置", "星期日 06:00", "周天 08:00", "Resets Thu, 6:00 AM", "Resets Monday",
+    "2 天后重置", "Resets in 3 days", "in 2d 4h",
+  ] {
+    precondition(
+      QuotaItem.hasMultiDayResetMarker(multi), "Expected multi-day marker match for: \(multi)")
+  }
+  for singleDay in ["重置时间：15:42", "3 小时 15 分后重置", "Resets at 3:42 PM", "明天 03:00 重置"] {
+    precondition(
+      !QuotaItem.hasMultiDayResetMarker(singleDay),
+      "Expected NO multi-day marker for single-day text: \(singleDay)")
+  }
+
+  // Dual-weekly conflict & >2 items cap + English label standardization
   let conflictSnap = UsageSnapshot(
     schemaVersion: 5, status: "ok", updatedAtMs: now, lastAttemptAtMs: now,
     cooldownUntilMs: 0, backoffUntilMs: 0, accountPath: "/usage", planTier: "ULTRA",
     items: [
       QuotaItem(
-        windowKind: "weekly", label: "每周用量", percent: 20, valueKind: "used",
+        windowKind: "weekly", label: "Weekly limit", percent: 20, valueKind: "used",
         resetText: "周一 06:00 重置", resetAtMs: now + 4 * 86400_000),
       QuotaItem(
-        windowKind: "weekly", label: "每周用量", percent: 3, valueKind: "used", resetText: "重置时间：15:42",
-        resetAtMs: now + 3 * 3600_000),
+        windowKind: "weekly", label: "Weekly usage", percent: 3, valueKind: "used",
+        resetText: "重置时间：15:42", resetAtMs: now + 3 * 3600_000),
       QuotaItem(
-        windowKind: "current", label: "当前用量", percent: 99, valueKind: "used",
+        windowKind: "current", label: "Current usage", percent: 99, valueKind: "used",
         resetText: "重置时间：18:00", resetAtMs: now + 5 * 3600_000),
     ],
     summaryLines: ["不应保留"], errorCode: nil, errorText: nil, source: "silent_tab"
   ).sanitized(nowMs: now)
   precondition(conflictSnap.items.count == 2, "Expected <= 2 items")
   precondition(
-    conflictSnap.items[0].canonicalKind == "current" && conflictSnap.items[0].percent == 3,
-    "Shorter reset must be current")
+    conflictSnap.items[0].canonicalKind == "current" && conflictSnap.items[0].percent == 3
+      && conflictSnap.items[0].label == "当前用量",
+    "Shorter reset must be current with standardized Chinese label")
   precondition(
-    conflictSnap.items[1].canonicalKind == "weekly" && conflictSnap.items[1].percent == 20,
-    "Longer reset must be weekly")
+    conflictSnap.items[1].canonicalKind == "weekly" && conflictSnap.items[1].percent == 20
+      && conflictSnap.items[1].label == "每周用量",
+    "Longer reset must be weekly with standardized Chinese label")
   precondition(Set(conflictSnap.items.map(\.id)).count == 2 && conflictSnap.summaryLines.isEmpty)
+
+  // Close-reset (<=30m) & nil-reset scoring edge cases from JS parity
+  let closeResetScored = QuotaItem.normalizeItems(
+    [
+      QuotaItem(
+        windowKind: nil, label: "", percent: 72, valueKind: "used",
+        resetText: "周一 05:50 重置", resetAtMs: now + 230 * 60_000, headingExplicit: false),
+      QuotaItem(
+        windowKind: nil, label: "", percent: 14, valueKind: "used",
+        resetText: "重置时间：05:55", resetAtMs: now + 235 * 60_000, headingExplicit: false),
+    ],
+    refMs: now
+  )
+  precondition(
+    closeResetScored.count == 2 && closeResetScored[0].canonicalKind == "current"
+      && closeResetScored[0].percent == 14 && closeResetScored[1].canonicalKind == "weekly"
+      && closeResetScored[1].percent == 72,
+    "<=30m close reset must fall back to multi-day marker scoring")
+
+  let nilResetScored = QuotaItem.normalizeItems(
+    [
+      QuotaItem(
+        windowKind: "weekly", label: "", percent: 64, valueKind: "used",
+        resetText: "周四 06:00 重置", resetAtMs: now + 3 * 86400_000, headingExplicit: true),
+      QuotaItem(
+        windowKind: nil, label: "", percent: 11, valueKind: "used", resetText: "",
+        resetAtMs: nil, headingExplicit: false),
+    ],
+    refMs: now
+  )
+  precondition(
+    nilResetScored.count == 2 && nilResetScored[0].canonicalKind == "current"
+      && nilResetScored[0].percent == 11 && nilResetScored[1].canonicalKind == "weekly"
+      && nilResetScored[1].percent == 64,
+    "Missing resetAtMs on headingless card must not steal weekly from explicit weekly card")
+
+  // Three-entry zero-metric duplicate: [current 0%, weekly 0%, current 0%] -> exactly 2 distinct cards
+  let zeroTriplet = QuotaItem.normalizeItems(
+    [
+      QuotaItem(
+        windowKind: "current", percent: 0, valueKind: "used", resetText: "", resetAtMs: nil,
+        headingExplicit: true),
+      QuotaItem(
+        windowKind: "weekly", percent: 0, valueKind: "used", resetText: "", resetAtMs: nil,
+        headingExplicit: true),
+      QuotaItem(
+        windowKind: "current", percent: 0, valueKind: "used", resetText: "", resetAtMs: nil,
+        headingExplicit: true),
+    ],
+    refMs: now
+  )
+  precondition(
+    zeroTriplet.count == 2 && zeroTriplet[0].canonicalKind == "current"
+      && zeroTriplet[1].canonicalKind == "weekly",
+    "Identical 0% current/weekly pair with repeated current card must deduplicate to 2 distinct cards"
+  )
 
   let cdText = TimeFormatterHelper.countdownText(
     item: QuotaItem(
@@ -79,6 +198,61 @@ func runSwiftSelfTests() {
     nowMs: now, isRefreshing: false
   )
   precondition(cdText.hasPrefix("2 小时后重置"), "Unexpected countdown: \(cdText)")
+
+  // 1b. SemanticVersion comparison, HostRecord extVersion backward compatibility & timing invariants
+  precondition(SemanticVersion.isOlder("5.0.0", than: "5.1.0"))
+  precondition(!SemanticVersion.isOlder("5.10.0", than: "5.2.0"))
+  precondition(SemanticVersion.compare("5.10.0", "5.2.0") == .orderedDescending)
+  precondition(SemanticVersion.compare("5.1", "5.1.0") == .orderedSame)
+  precondition(SemanticVersion.isOlder("5.1.0-beta.1", than: "5.1.0"))
+  precondition(!SemanticVersion.isOlder("5.1.0", than: "5.1.0"))
+  precondition(!SemanticVersion.isOlder(nil, than: "5.1.0"))
+  precondition(!SemanticVersion.isOlder("", than: "5.1.0"))
+  precondition(SemanticVersion.compare("invalid", "5.1.0") == nil)
+
+  // Legacy HostRecord JSON missing extVersion must decode without error
+  let legacyHostJSON =
+    #"{"connected":true,"pid":\#(myPid),"profileDir":"Default","socketPath":"/tmp/b.sock","updatedAtMs":\#(now),"schemaVersion":5}"#
+    .data(using: .utf8)!
+  guard let legacyHostRec = try? JSONDecoder().decode(HostRecord.self, from: legacyHostJSON) else {
+    preconditionFailure("Legacy HostRecord without extVersion must decode cleanly")
+  }
+  precondition(legacyHostRec.extVersion == nil && legacyHostRec.profileDir == "Default")
+  let v51HostRec = HostRecord(
+    connected: true, pid: myPid, profileDir: "Default", socketPath: "/tmp/b.sock",
+    updatedAtMs: now, extVersion: "5.1.0 a@b.co")
+  precondition(v51HostRec.extVersion == "5.1.0")
+
+  // Timing & timeout gradient invariants:
+  // heartbeat 60s -> staleHostTTL 180s (3x); pollTab (15s/17s) < inFlight (22s) < socket (25s)
+  precondition(NativeHost.heartbeatMs == 60_000, "Expected 60s heartbeat")
+  precondition(
+    BridgePaths.staleHostTTLMs == 180_000
+      && NativeHost.staleHostTTLMs == BridgePaths.staleHostTTLMs
+      && BridgePaths.staleHostTTLMs == Double(NativeHost.heartbeatMs * 3),
+    "Expected unified 180s staleHostTTLMs (3x heartbeat)")
+  precondition(
+    15_000 < NativeHost.inFlightTimeoutMs && 17_000 < NativeHost.inFlightTimeoutMs
+      && NativeHost.inFlightTimeoutMs == 22_000
+      && NativeHost.inFlightTimeoutMs < UnixSocketClient.defaultTimeoutSec * 1000
+      && UnixSocketClient.defaultTimeoutSec == 25,
+    "Expected strict timeout gradient: 15s/17s < 22s < 25s")
+
+  // 180s TTL boundary check: 179s alive vs 181s expired
+  let rec179 = HostRecord(
+    connected: true, pid: myPid, profileDir: "Default",
+    socketPath: mockStateDir.appendingPathComponent("ttl.sock").path,
+    updatedAtMs: now - 179_000, extVersion: "5.1.0")
+  let rec181 = HostRecord(
+    connected: true, pid: myPid, profileDir: "Default",
+    socketPath: mockStateDir.appendingPathComponent("ttl.sock").path,
+    updatedAtMs: now - 181_000, extVersion: "5.1.0")
+  precondition(
+    BridgePaths.isHostRecordAlive(rec179, nowMs: now),
+    "Host record at 179s must still be alive under 180s TTL")
+  precondition(
+    !BridgePaths.isHostRecordAlive(rec181, nowMs: now),
+    "Host record at 181s must be expired under 180s TTL")
 
   // 2. v4 -> v5 SharedConfig migration & customProfiles omission when empty
   let fresh = SharedConfig.default
@@ -196,7 +370,7 @@ func runSwiftSelfTests() {
     fallbackProfiles.count == 3
       && fallbackProfiles.first(where: { $0.dir == "Default" })?.displayName == "工作主号")
 
-  // 5. ChromeLauncher arguments, lazy legacy snapshot migration, socket strict matching & zero-polling ViewModel
+  // 5. ChromeLauncher arguments, lazy legacy snapshot migration, socket strict matching, ViewModel drift & spa_loading_timeout
   precondition(
     ChromeLauncher.launchArguments(
       profileDir: "Profile 1", urlString: "https://gemini.google.com/usage") == [
@@ -251,11 +425,53 @@ func runSwiftSelfTests() {
       status: "ok", updatedAtMs: now - 5 * 60_000, lastAttemptAtMs: now - 5 * 60_000,
       cooldownUntilMs: 0, backoffUntilMs: 0, planTier: "ULTRA", items: activeItems,
       summaryLines: [], errorCode: nil, errorText: nil, source: "silent_tab"),
-    previewConfig: SharedConfig(autoRefreshMinutes: 10), previewConnected: true, previewNowMs: now
+    previewConfig: SharedConfig(autoRefreshMinutes: 10), previewConnected: true, previewNowMs: now,
+    previewExtVersion: "5.1.0", previewAppVersion: "5.1.0"
   )
   precondition(
     !vm5.shouldTriggerRefresh(manual: false) && vm5.shouldTriggerRefresh(manual: true)
-      && vm5.footerStatusText == "5 分钟前同步")
+      && vm5.footerStatusText == "5 分钟前同步" && !vm5.hasExtensionVersionDrift
+      && vm5.extensionDriftNoticeText == nil)
+
+  // Extension version drift gentle inline reminder (non-blocking)
+  let vmDrift = UsageViewModel(
+    previewSnapshot: UsageSnapshot(
+      status: "ok", updatedAtMs: now - 30_000, lastAttemptAtMs: now - 30_000,
+      cooldownUntilMs: 0, backoffUntilMs: 0, planTier: "ULTRA", items: activeItems,
+      summaryLines: [], errorCode: nil, errorText: nil, source: "silent_tab"),
+    previewConnected: true, previewNowMs: now, previewExtVersion: "5.0.0",
+    previewAppVersion: "5.1.0"
+  )
+  precondition(
+    vmDrift.hasExtensionVersionDrift
+      && vmDrift.extensionDriftNoticeText == "扩展仍为旧版，请在 Chrome 扩展页点 ↻ 刷新"
+      && vmDrift.snapshot.items.count == 2 && vmDrift.inlineNoticeText == nil,
+    "Extension version drift must surface gentle inline reminder without blocking quota display")
+
+  let vmNewerExt = UsageViewModel(
+    previewSnapshot: UsageSnapshot(
+      status: "ok", updatedAtMs: now - 30_000, lastAttemptAtMs: now - 30_000,
+      cooldownUntilMs: 0, backoffUntilMs: 0, planTier: "ULTRA", items: activeItems,
+      summaryLines: [], errorCode: nil, errorText: nil, source: "silent_tab"),
+    previewConnected: true, previewNowMs: now, previewExtVersion: "5.10.0",
+    previewAppVersion: "5.2.0"
+  )
+  precondition(!vmNewerExt.hasExtensionVersionDrift && vmNewerExt.extensionDriftNoticeText == nil)
+
+  // Cold-start spa_loading_timeout clear Chinese status & tooltip
+  let vmColdSlowEmpty = UsageViewModel(
+    previewSnapshot: UsageSnapshot(
+      status: "error", updatedAtMs: 0, lastAttemptAtMs: now - 5_000,
+      cooldownUntilMs: now + 55_000, backoffUntilMs: 0, planTier: nil, items: [],
+      summaryLines: [], errorCode: "spa_loading_timeout", errorText: "用量页加载超时",
+      source: "silent_tab"),
+    previewConnected: true, previewNowMs: now
+  )
+  precondition(
+    vmColdSlowEmpty.emptyTransientHintText == "后台页面加载较慢，稍后重试或点原页查看"
+      && vmColdSlowEmpty.footerTooltipText.contains("后台页面加载较慢，稍后重试或点原页查看"),
+    "Expected clear Chinese spa_loading_timeout guidance")
+
   let vmManual = UsageViewModel(
     previewSnapshot: UsageSnapshot(
       status: "ok", updatedAtMs: now - 60 * 60_000, lastAttemptAtMs: now - 60 * 60_000,
@@ -270,7 +486,7 @@ func runSwiftSelfTests() {
   runNativeHostSubprocessE2ETests(tempRoot: tempRoot, now: now)
 
   print(
-    "SWIFT_SELF_TEST: ALL_PASSED (v5.0.0 pure-Swift minimalist refactor: zero Node.js + NativeHost live E2E + anti-hijack + single-use claim_bind + per-profile refresh lock + zero-PII ChromeProfileScanner + zero background polling)"
+    "SWIFT_SELF_TEST: ALL_PASSED (v5.1.0 pure-Swift hardened refactor: slim StateEnvelope + extVersion semver drift + Swift normalization single source of truth + 60s/180s TTL + 15s/17s/22s/25s timeout gradient + NativeHost live E2E)"
   )
 }
 
@@ -403,16 +619,22 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
   if let savedHome { setenv("HOME", savedHome, 1) } else { unsetenv("HOME") }
   precondition(probeOK, "Expected NativeHost.probeHost env -i handshake to succeed")
 
-  // B) Single-profile auto-bind + ping/pong with reqId + chrome-extension:// argv routing
+  // B) Single-profile auto-bind + ping/pong with extVersion + slim StateEnvelope verification
   let host1 = LiveHostSession(
     execPath: execPath, home: e2eHome.path, chromeDir: e2eChrome.path,
     arg: "chrome-extension://nnicicidikekpkldgibphoolhpaaegjg/")
   defer { host1.closeAndWait() }
 
-  host1.send(["type": "ping", "reqId": 42])
+  host1.send(["type": "ping", "reqId": 42, "extVersion": "5.0.0"])
   guard let pong1 = host1.waitForFrame(matching: { ($0["type"] as? String) == "pong" }) else {
     preconditionFailure("Expected pong frame from live --native-host")
   }
+  let allowedEnvelopeKeys: Set<String> = [
+    "type", "pid", "boundProfileDir", "boundDisplayName", "inFlight", "reqId", "schemaVersion",
+  ]
+  precondition(
+    Set(pong1.keys) == allowedEnvelopeKeys,
+    "StateEnvelope must contain exact 7 minimal extension fields, got keys: \(pong1.keys)")
   precondition((pong1["reqId"] as? Int) == 42 && (pong1["schemaVersion"] as? Int) == 5)
   precondition(
     (pong1["boundProfileDir"] as? String) == "Default",
@@ -420,13 +642,59 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
   precondition(
     (pong1["boundDisplayName"] as? String) == "工作主号",
     "Expected boundDisplayName to match Default profile")
+  _ = host1.waitForFrame(matching: { ($0["type"] as? String) == "state_sync" })
+
+  guard let host1Pid = pong1["pid"] as? Int else { preconditionFailure("Missing host1 pid") }
+  let host1FileURL = BridgePaths.hostsDir.appendingPathComponent("host-\(host1Pid).json")
+  guard let host1RecOld = BridgePaths.readJSON(HostRecord.self, from: host1FileURL) else {
+    preconditionFailure("Expected host-\(host1Pid).json on disk")
+  }
+  precondition(
+    host1RecOld.extVersion == "5.0.0",
+    "Expected HostRecord.extVersion to persist 5.0.0 from ping")
+
+  host1.send(["type": "hello", "profileDir": "Default", "extVersion": "5.1.0", "reqId": 43])
+  _ = host1.waitForFrame(matching: {
+    ($0["type"] as? String) == "state_sync" && ($0["reqId"] as? Int) == 43
+  })
+  guard let host1RecUpdated = BridgePaths.readJSON(HostRecord.self, from: host1FileURL) else {
+    preconditionFailure("Expected updated host-\(host1Pid).json")
+  }
+  precondition(
+    host1RecUpdated.extVersion == "5.1.0",
+    "Expected HostRecord.extVersion to update to 5.1.0 on hello")
+
+  // If AF_UNIX bind is allowed, verify liveHosts 179s/181s TTL on disk AND verify removed socket `status` cmd returns unknown_cmd
+  if afUnixBindAllowed {
+    let allowedPrefix = e2eState.standardizedFileURL.path + "/"
+    let liveNow = Date().timeIntervalSince1970 * 1000
+    let live179 = BridgePaths.liveHosts(nowMs: liveNow + 179_000)
+    precondition(
+      live179.contains(where: { $0.pid == Int32(host1Pid) && $0.extVersion == "5.1.0" }),
+      "liveHosts must retain host at +179s and preserve extVersion")
+    let live181 = BridgePaths.liveHosts(nowMs: liveNow + 181_000)
+    precondition(
+      !live181.contains(where: { $0.pid == Int32(host1Pid) }),
+      "liveHosts must expire host at +181s")
+
+    if let host1Sock = BridgePaths.socketForProfile("Default"),
+      case .success(let unknownReply) = UnixSocketClient.sendLine(
+        #"{"cmd":"status"}"#, socketPath: host1Sock, allowedPrefix: allowedPrefix, timeoutSec: 5)
+    {
+      precondition(
+        unknownReply.contains(#""status":"unknown_cmd""#),
+        "Removed v4 socket status branch must return unknown_cmd, got \(unknownReply)")
+    } else {
+      preconditionFailure("Expected socket reply for removed status command")
+    }
+  }
 
   // C) Anti-hijack: 2nd host attempting hello with already-claimed "Default" clears binding & emits profile_resolved: null
   let host2 = LiveHostSession(
     execPath: execPath, home: e2eHome.path, chromeDir: e2eChrome.path, arg: "--native-host")
   defer { host2.closeAndWait() }
 
-  host2.send(["type": "hello", "profileDir": "Default", "reqId": 7])
+  host2.send(["type": "hello", "profileDir": "Default", "extVersion": "5.1.0", "reqId": 7])
   guard
     let resolvedConflict = host2.waitForFrame(matching: {
       ($0["type"] as? String) == "profile_resolved"
@@ -440,7 +708,8 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
     preconditionFailure("Expected state_sync after conflict")
   }
   precondition(
-    syncConflict["boundProfileDir"] is NSNull && syncConflict["boundDisplayName"] is NSNull)
+    syncConflict["boundProfileDir"] is NSNull && syncConflict["boundDisplayName"] is NSNull
+      && Set(syncConflict.keys) == allowedEnvelopeKeys)
 
   // D) Expired pending-bind rejected + valid customProfiles claim_bind single-use consumption
   SharedConfigStore.shared.save(
@@ -509,11 +778,22 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
   try? fm.removeItem(at: BridgePaths.pendingBindURL)
   host3.closeAndWait()
 
-  // E) Per-profile refresh-<key>.lock contention + refresh dispatch + usage_result snapshot persistence
+  // E) Per-profile refresh-<key>.lock contention + refresh dispatch + raw usage_result normalization & persistence
   let lockURL = e2eState.appendingPathComponent("refresh-Profile_9.lock")
   let foreignLock =
     #"{"pid":\#(ProcessInfo.processInfo.processIdentifier),"profileDir":"Profile 9","startedAtMs":\#(now),"expiresAtMs":\#(now + 15_000)}"#
   BridgePaths.writeSecureFileAtomic(data: foreignLock.data(using: .utf8)!, to: lockURL)
+
+  let rawBrowserItems: [[String: Any]] = [
+    [
+      "windowKind": "weekly", "headingExplicit": true, "percent": 65, "valueKind": "used",
+      "resetText": "周一 06:00", "resetAtMs": now + 3 * 86400_000,
+    ],
+    [
+      "windowKind": "current", "headingExplicit": true, "percent": 22, "valueKind": "used",
+      "resetText": "重置时间：18:00", "resetAtMs": now + 3600_000,
+    ],
+  ]
 
   if afUnixBindAllowed {
     guard let host2Sock = BridgePaths.socketForProfile("Profile 9") else {
@@ -549,17 +829,7 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
 
     host2.send([
       "type": "usage_result", "ok": true, "source": "silent_tab", "accountPath": "/u/0/usage",
-      "planTier": "ultra",
-      "items": [
-        [
-          "windowKind": "current", "percent": 22, "valueKind": "used", "resetText": "重置时间：18:00",
-          "resetAtMs": now + 3600_000,
-        ],
-        [
-          "windowKind": "weekly", "percent": 65, "valueKind": "used", "resetText": "周一 06:00",
-          "resetAtMs": now + 3 * 86400_000,
-        ],
-      ],
+      "planTier": "ultra", "items": rawBrowserItems,
     ])
     precondition(sockDone.wait(timeout: .now() + 5.0) == .success)
     guard case .success(let okLine) = box.value, okLine.contains(#""status":"ok""#) else {
@@ -585,17 +855,7 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
 
     host2.send([
       "type": "usage_result", "ok": true, "source": "silent_tab", "accountPath": "/u/0/usage",
-      "planTier": "ultra",
-      "items": [
-        [
-          "windowKind": "current", "percent": 22, "valueKind": "used", "resetText": "重置时间：18:00",
-          "resetAtMs": now + 3600_000,
-        ],
-        [
-          "windowKind": "weekly", "percent": 65, "valueKind": "used", "resetText": "周一 06:00",
-          "resetAtMs": now + 3 * 86400_000,
-        ],
-      ],
+      "planTier": "ultra", "items": rawBrowserItems,
     ])
     _ = host2.waitForFrame(matching: { ($0["type"] as? String) == "state_sync" })
   }
@@ -611,7 +871,9 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
   precondition(
     (snapPerms & 0o777) == 0o600 && savedSnap.profileDir == "Profile 9"
       && savedSnap.planTier == "ULTRA" && savedSnap.items.count == 2
-      && savedSnap.items[0].percent == 22 && savedSnap.items[1].percent == 65)
+      && savedSnap.items[0].canonicalKind == "current" && savedSnap.items[0].label == "当前用量"
+      && savedSnap.items[0].percent == 22 && savedSnap.items[1].canonicalKind == "weekly"
+      && savedSnap.items[1].label == "每周用量" && savedSnap.items[1].percent == 65)
 
   host1.closeAndWait()
   host2.closeAndWait()
