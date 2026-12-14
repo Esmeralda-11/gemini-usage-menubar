@@ -3,7 +3,7 @@ import SwiftUI
 
 typealias ViewState<Value> = SwiftUI.State<Value>
 
-// MARK: - Apple-Native Frosted-Glass SwiftUI Card (v5.1.0 · 300pt Baseline)
+// MARK: - Apple-Native Frosted-Glass SwiftUI Card (v5.2.0 · 300pt Baseline)
 
 struct GeminiSparkleShape: Shape {
   func path(in rect: CGRect) -> Path {
@@ -267,6 +267,81 @@ struct InlineNoticeCallout: View {
     .overlay(
       RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(
         gentle ? Color.primary.opacity(0.10) : Color.orange.opacity(0.20), lineWidth: 0.5))
+  }
+}
+
+struct UpdateNoticeBar: View {
+  let version: String
+  let summary: String?
+  let onOpenUpdate: () -> Void
+  let onDismiss: () -> Void
+
+  @ViewState private var updateHovered = false
+  @ViewState private var dismissHovered = false
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 6) {
+      Image(systemName: "arrow.up.circle")
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(Color.secondary)
+      Text("发现新版本 v\(version)")
+        .font(.system(size: 11, weight: .medium).monospacedDigit())
+        .foregroundStyle(Color.primary.opacity(0.86))
+        .lineLimit(1)
+        .minimumScaleFactor(0.88)
+        .truncationMode(.tail)
+      Spacer(minLength: 4)
+      HStack(spacing: 3.5) {
+        Button(action: onOpenUpdate) {
+          Text("更新")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(updateHovered ? .primary : Color.primary.opacity(0.86))
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(
+              RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(Color.primary.opacity(updateHovered ? 0.13 : 0.075))
+            )
+            .overlay(
+              RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(Color.primary.opacity(updateHovered ? 0.18 : 0.11), lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(
+          summary.map { "前往 GitHub Releases 查看 v\(version)：\($0)" }
+            ?? "在系统浏览器中打开 GitHub Releases 更新页面"
+        )
+        .onHover { updateHovered = $0 }
+
+        Button(action: onDismiss) {
+          Image(systemName: "xmark")
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(dismissHovered ? .primary : .secondary)
+            .frame(width: 19, height: 19)
+            .background(
+              RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(dismissHovered ? Color.primary.opacity(0.09) : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel("忽略此版本")
+        .help("忽略 v\(version) 更新提醒（发布更高版本后自动恢复）")
+        .onHover { dismissHovered = $0 }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.leading, 10)
+    .padding(.trailing, 5.5)
+    .padding(.vertical, 4.5)
+    .background(
+      RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05))
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(
+        Color.primary.opacity(0.10), lineWidth: 0.5))
   }
 }
 
@@ -541,6 +616,37 @@ struct PopoverContentView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  private func updateBar(for version: String) -> some View {
+    UpdateNoticeBar(
+      version: version,
+      summary: viewModel.visibleUpdateSummary,
+      onOpenUpdate: { viewModel.openUpdateReleasePage() },
+      onDismiss: {
+        withAnimation(.easeInOut(duration: 0.16)) {
+          viewModel.dismissAvailableUpdate()
+        }
+      }
+    )
+  }
+
+  @ViewBuilder private var connectedNoticesStack: some View {
+    let notice = viewModel.inlineNoticeText
+    let drift = (notice == nil) ? viewModel.extensionDriftNoticeText : nil
+    let updateVer = viewModel.visibleUpdateVersion
+    if notice != nil || drift != nil || updateVer != nil {
+      VStack(spacing: 6) {
+        if let notice {
+          InlineNoticeCallout(text: notice)
+        } else if let drift {
+          InlineNoticeCallout(text: drift, gentle: true)
+        }
+        if let updateVer {
+          updateBar(for: updateVer)
+        }
+      }
+    }
+  }
+
   @ViewBuilder private var bodySection: some View {
     let name = viewModel.activeProfileDisplayName
     switch viewModel.effectiveProfileStatus {
@@ -586,6 +692,9 @@ struct PopoverContentView: View {
         }
         .buttonStyle(.borderedProminent).controlSize(.small).help(
           "在「\(name)」Chrome 打开官方用量页，自动完成绑定并同步")
+        if let updateVer = viewModel.visibleUpdateVersion {
+          updateBar(for: updateVer)
+        }
       }
       .padding(.horizontal, 16).padding(.vertical, 13)
 
@@ -593,13 +702,23 @@ struct PopoverContentView: View {
       if !viewModel.snapshot.items.isEmpty {
         VStack(spacing: 13) {
           quotaRowsBlock
-          ClosedChromeLaunchBar(profileName: name) { viewModel.openActiveProfileUsageInChrome() }
+          VStack(spacing: 6) {
+            ClosedChromeLaunchBar(profileName: name) { viewModel.openActiveProfileUsageInChrome() }
+            if let updateVer = viewModel.visibleUpdateVersion {
+              updateBar(for: updateVer)
+            }
+          }
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
       } else if !viewModel.snapshot.summaryLines.isEmpty {
         VStack(alignment: .leading, spacing: 11) {
           summaryRowsBlock
-          ClosedChromeLaunchBar(profileName: name) { viewModel.openActiveProfileUsageInChrome() }
+          VStack(spacing: 6) {
+            ClosedChromeLaunchBar(profileName: name) { viewModel.openActiveProfileUsageInChrome() }
+            if let updateVer = viewModel.visibleUpdateVersion {
+              updateBar(for: updateVer)
+            }
+          }
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
       } else {
@@ -618,6 +737,9 @@ struct PopoverContentView: View {
               .truncationMode(.middle).frame(maxWidth: .infinity).padding(.vertical, 4.5)
           }
           .buttonStyle(.borderedProminent).controlSize(.small).padding(.top, 2)
+          if let updateVer = viewModel.visibleUpdateVersion {
+            updateBar(for: updateVer)
+          }
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
       }
@@ -626,21 +748,13 @@ struct PopoverContentView: View {
       if !viewModel.snapshot.items.isEmpty {
         VStack(spacing: 14) {
           quotaRowsBlock
-          if let notice = viewModel.inlineNoticeText {
-            InlineNoticeCallout(text: notice)
-          } else if let drift = viewModel.extensionDriftNoticeText {
-            InlineNoticeCallout(text: drift, gentle: true)
-          }
+          connectedNoticesStack
         }
         .padding(.horizontal, 16).padding(.vertical, 15)
       } else if !viewModel.snapshot.summaryLines.isEmpty {
         VStack(alignment: .leading, spacing: 11) {
           summaryRowsBlock
-          if let notice = viewModel.inlineNoticeText {
-            InlineNoticeCallout(text: notice)
-          } else if let drift = viewModel.extensionDriftNoticeText {
-            InlineNoticeCallout(text: drift, gentle: true)
-          }
+          connectedNoticesStack
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
       } else {
@@ -661,17 +775,13 @@ struct PopoverContentView: View {
                   width: 118, height: 10)
               }
             }
-          } else if let notice = viewModel.inlineNoticeText {
-            InlineNoticeCallout(text: notice)
-          } else {
+          } else if viewModel.inlineNoticeText == nil {
             Text(viewModel.emptyTransientHintText ?? "点击右上角刷新按钮同步一次最新额度")
               .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(
                 horizontal: false, vertical: true
               ).frame(maxWidth: .infinity, alignment: .leading)
-            if let drift = viewModel.extensionDriftNoticeText {
-              InlineNoticeCallout(text: drift, gentle: true)
-            }
           }
+          connectedNoticesStack
         }
         .padding(.horizontal, 16).padding(.vertical, 15)
       }
@@ -731,6 +841,11 @@ struct PopoverContentView: View {
         ChromeProfileInfo(
           dir: "Profile 2", displayName: "测试号", extensionInstalled: false, isConnected: false),
       ]
+      let previewUpdate = UpdateState(
+        checkedAtMs: now - 60_000, lastAttemptAtMs: now - 60_000, latestVersion: "5.3.0",
+        releaseTag: "v5.3.0",
+        releaseURL: AppUpdateChecker.releaseTagPageURLString(forTag: "v5.3.0"),
+        releaseSummary: "优化更新检测与多账号体验")
       func snap(_ tier: String, _ age: Double) -> UsageSnapshot {
         UsageSnapshot(
           status: "ok", updatedAtMs: now - age, lastAttemptAtMs: now - age, cooldownUntilMs: 0,
@@ -742,26 +857,55 @@ struct PopoverContentView: View {
           "light-normal.png", false, false,
           UsageViewModel(
             previewSnapshot: snap("ULTRA", 15_000), previewProfiles: profiles,
-            previewConnected: true, previewNowMs: now)
+            previewConnected: true, previewNowMs: now, previewAppVersion: "5.2.0")
+        ),
+        (
+          "light-update-available.png", false, false,
+          UsageViewModel(
+            previewSnapshot: snap("ULTRA", 15_000), previewProfiles: profiles,
+            previewConnected: true, previewNowMs: now, previewExtVersion: "5.2.0",
+            previewAppVersion: "5.2.0", previewUpdateState: previewUpdate)
+        ),
+        (
+          "dark-update-available.png", true, false,
+          UsageViewModel(
+            previewSnapshot: snap("ULTRA", 15_000), previewProfiles: profiles,
+            previewConnected: true, previewNowMs: now, previewExtVersion: "5.2.0",
+            previewAppVersion: "5.2.0", previewUpdateState: previewUpdate)
+        ),
+        (
+          "light-update-with-ext-drift.png", false, false,
+          UsageViewModel(
+            previewSnapshot: snap("ULTRA", 25_000), previewProfiles: profiles,
+            previewConnected: true, previewNowMs: now, previewExtVersion: "5.1.0",
+            previewAppVersion: "5.2.0", previewUpdateState: previewUpdate)
+        ),
+        (
+          "dark-update-with-ext-drift.png", true, false,
+          UsageViewModel(
+            previewSnapshot: snap("ULTRA", 25_000), previewProfiles: profiles,
+            previewConnected: true, previewNowMs: now, previewExtVersion: "5.1.0",
+            previewAppVersion: "5.2.0", previewUpdateState: previewUpdate)
         ),
         (
           "dark-chrome-closed-cached.png", true, false,
           UsageViewModel(
             previewSnapshot: snap("PRO", 300_000),
             previewConfig: SharedConfig(activeProfileDir: "Profile 1"), previewProfiles: profiles,
-            previewConnected: false, previewNowMs: now)
+            previewConnected: false, previewNowMs: now, previewAppVersion: "5.2.0")
         ),
         (
           "dark-extension-missing.png", true, false,
           UsageViewModel(
             previewSnapshot: .empty, previewConfig: SharedConfig(activeProfileDir: "Profile 2"),
-            previewProfiles: profiles, previewConnected: false, previewNowMs: now)
+            previewProfiles: profiles, previewConnected: false, previewNowMs: now,
+            previewAppVersion: "5.2.0")
         ),
         (
           "dark-rules-view.png", true, true,
           UsageViewModel(
             previewSnapshot: snap("ULTRA", 120_000), previewProfiles: profiles,
-            previewConnected: true, previewNowMs: now)
+            previewConnected: true, previewNowMs: now, previewAppVersion: "5.2.0")
         ),
       ]
       for c in cases {

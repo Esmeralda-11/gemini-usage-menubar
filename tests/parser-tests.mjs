@@ -1,4 +1,4 @@
-// Gemini Usage MenuBar v5.1.0 — Real-DOM Parser, Privacy Firewall & Extension Contract Tests (T01..T17)
+// Gemini Usage MenuBar v5.2.0 — Real-DOM Parser, Privacy Firewall & Extension Contract Tests (T01..T17)
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -920,7 +920,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(authRes.errorCode, 'auth_required');
 
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
-  assert.equal(manifest.version, '5.1.0');
+  assert.equal(manifest.version, '5.2.0');
   assert.ok(manifest.key && manifest.key.startsWith('MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A'));
   assert.deepEqual(manifest.permissions, ['nativeMessaging', 'tabs', 'scripting', 'alarms', 'storage']);
   assert.equal(manifest.permissions.includes('identity'), false);
@@ -969,7 +969,7 @@ const LOC = { href: 'https://gemini.google.com/u/0/usage', pathname: '/u/0/usage
   assert.equal(okBind.sent[0].nonce, 'abcdef0123456789abcdef0123456789');
   assert.equal(okBind.replaced, '/u/0/usage?pli=1');
   assert.equal(runContent(`${bindPrefix}short`).sent.length, 0);
-  console.log('PASS T12: Upstream/auth DOM states + manifest v5.1.0 permissions + content.js #gum_bind scrub');
+  console.log('PASS T12: Upstream/auth DOM states + manifest v5.2.0 permissions + content.js #gum_bind scrub');
 }
 
 // T13: Real Angular Material <mat-sidenav-container>/<bard-sidenav-container> & <mat-drawer-container> + Minimal Popup

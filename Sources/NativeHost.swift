@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// MARK: - Pure-Swift Chrome Native Messaging Host & AF_UNIX Bridge (v5.1.0 · Zero AppKit · Zero Node.js)
+// MARK: - Pure-Swift Chrome Native Messaging Host & AF_UNIX Bridge (v5.2.0 · Zero AppKit · Zero Node.js)
 
 enum NativeHost {
   static let schemaVersion = 5
@@ -217,7 +217,7 @@ private final class NativeHostEngine {
 
     installSignalAndHeartbeatSources()
     startStdinReaderThread()
-    logLine("v5.1.0 host ready on \(socketURL.path)")
+    logLine("v5.2.0 host ready on \(socketURL.path)")
   }
 
   private func rotateBootLogIfNeeded() {

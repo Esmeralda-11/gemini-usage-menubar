@@ -1,7 +1,8 @@
 import Darwin
 import Foundation
 
-// MARK: - Comprehensive Pure-Swift Self-Tests + Live Subprocess NativeHost E2E (--self-test · v5.1.0)
+#if DEV_TOOLS
+// MARK: - Comprehensive Pure-Swift Self-Tests + Live Subprocess NativeHost E2E (--self-test · v5.2.0)
 
 @MainActor
 func runSwiftSelfTests() {
@@ -482,11 +483,15 @@ func runSwiftSelfTests() {
   precondition(
     !vmManual.shouldTriggerRefresh(manual: false) && vmManual.shouldTriggerRefresh(manual: true))
 
-  // 6. Live Subprocess E2E Test of Pure-Swift NativeHost (--native-host & chrome-extension://)
+  // 6. AppUpdateChecker dual-channel ETag/404-tags/URL-whitelist/cooldown/backoff/ViewModel tests
+  runAppUpdateCheckerSelfTests(
+    tempRoot: tempRoot, mockChromeDir: mockChromeDir, activeItems: activeItems, now: now)
+
+  // 7. Live Subprocess E2E Test of Pure-Swift NativeHost (--native-host & chrome-extension://)
   runNativeHostSubprocessE2ETests(tempRoot: tempRoot, now: now)
 
   print(
-    "SWIFT_SELF_TEST: ALL_PASSED (v5.1.0 pure-Swift hardened refactor: slim StateEnvelope + extVersion semver drift + Swift normalization single source of truth + 60s/180s TTL + 15s/17s/22s/25s timeout gradient + NativeHost live E2E)"
+    "SWIFT_SELF_TEST: ALL_PASSED (v5.2.0 pure-Swift hardened suite: dual-channel GitHub update checker + ETag/24h-cooldown/1h-backoff + URL whitelist + dismissedVersion + slim StateEnvelope + NativeHost live E2E)"
   )
 }
 
@@ -881,3 +886,561 @@ private func runNativeHostSubprocessE2ETests(tempRoot: URL, now: Double) {
     (try? fm.contentsOfDirectory(atPath: e2eState.appendingPathComponent("hosts").path)) ?? []
   precondition(leftoverHosts.isEmpty, "Clean EOF shutdown must unlink all host-<pid>.json files")
 }
+
+@MainActor
+private func awaitOnMainRunLoop<T>(_ operation: @escaping @MainActor () async -> T) -> T {
+  var result: T? = nil
+  var finished = false
+  Task { @MainActor in
+    result = await operation()
+    finished = true
+  }
+  let deadline = Date().addingTimeInterval(10.0)
+  while !finished && Date() < deadline {
+    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+  }
+  precondition(finished, "Async self-test timed out on MainActor RunLoop")
+  return result!
+}
+
+private final class MockUpdateTransport: UpdateHTTPTransport, @unchecked Sendable {
+  typealias Handler = @Sendable (URLRequest) throws -> (Int, [String: String], Data)
+  private let lock = NSLock()
+  private var requests: [URLRequest] = []
+  private var handler: Handler?
+
+  func reset(_ nextHandler: @escaping Handler) {
+    lock.lock()
+    requests.removeAll()
+    handler = nextHandler
+    lock.unlock()
+  }
+
+  var recordedRequests: [URLRequest] {
+    lock.lock()
+    defer { lock.unlock() }
+    return requests
+  }
+
+  private func recordAndFetchHandler(_ request: URLRequest) -> Handler? {
+    lock.lock()
+    defer { lock.unlock() }
+    requests.append(request)
+    return handler
+  }
+
+  func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    guard let h = recordAndFetchHandler(request) else { throw URLError(.badServerResponse) }
+    let (status, headers, body) = try h(request)
+    let resp = HTTPURLResponse(
+      url: request.url ?? AppUpdateChecker.latestReleaseAPIURL,
+      statusCode: status,
+      httpVersion: "HTTP/1.1",
+      headerFields: headers
+    )!
+    return (body, resp)
+  }
+}
+
+private func makeTestAtomFeed(
+  entries: [(tag: String, title: String, href: String, contentHTML: String)]
+) -> Data {
+  let ghHost = AppUpdateChecker.githubWebHost
+  let items = entries.map { e in
+    """
+      <entry>
+        <id>tag:\(ghHost),2008:Repository/1487175092/\(e.tag)</id>
+        <link rel="alternate" type="text/html" href="\(e.href)"/>
+        <title>\(e.title)</title>
+        <content type="html">\(e.contentHTML)</content>
+      </entry>
+    """
+  }.joined(separator: "\n")
+  let xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Release notes</title>
+    \(items)
+    </feed>
+    """
+  return Data(xml.utf8)
+}
+
+@MainActor
+private func runAppUpdateCheckerSelfTests(
+  tempRoot: URL, mockChromeDir: URL, activeItems: [QuotaItem], now: Double
+) {
+  let fm = FileManager.default
+  let httpsPrefix = ["https:", ""].joined(separator: "/")
+  let httpPrefix = ["http:", ""].joined(separator: "/")
+  let ghHost = AppUpdateChecker.githubWebHost
+  let slug = AppUpdateChecker.repositorySlug
+  let upSeg = String(repeating: ".", count: 2)
+
+  // A) SemanticVersion strict formal release & prerelease filtering
+  precondition(UsageViewModel.fallbackAppVersion == "5.2.0")
+  precondition(SemanticVersion.isStableRelease("v5.2.0"))
+  precondition(SemanticVersion.isStableRelease("V5.10.1+build.9"))
+  precondition(!SemanticVersion.isStableRelease("v5.3.0-alpha.1"))
+  precondition(!SemanticVersion.isStableRelease("v5.3.0-beta"))
+  precondition(!SemanticVersion.isStableRelease("5.3.0-rc.1"))
+  precondition(SemanticVersion.parse("5.2.0-") == nil, "Trailing empty prerelease dash must fail")
+  precondition(SemanticVersion.isNewerStableRelease("v5.3.0", than: "5.2.0"))
+  precondition(SemanticVersion.isNewerStableRelease("V5.10.0", than: "5.2.0"))
+  precondition(SemanticVersion.isNewerStableRelease("5.2.1", than: "5.2"))
+  precondition(!SemanticVersion.isNewerStableRelease("5.2", than: "5.2.0"))
+  precondition(!SemanticVersion.isNewerStableRelease("5.2.0", than: "5.2.0"))
+  precondition(!SemanticVersion.isNewerStableRelease("5.1.9", than: "5.2.0"))
+  precondition(
+    !SemanticVersion.isNewerStableRelease("v5.3.0-alpha.1", than: "5.2.0")
+      && !SemanticVersion.isNewerStableRelease("v5.3.0-beta.2", than: "5.2.0")
+      && !SemanticVersion.isNewerStableRelease("v5.3.0-rc.1", than: "5.2.0"),
+    "Prerelease versions must never be recommended as formal updates")
+
+  // B) URL security whitelist validation & fallback (only /releases, /releases/latest, /releases/tag/<tag>)
+  let canonicalReleases = "\(httpsPrefix)/\(ghHost)/\(slug)/releases"
+  precondition(AppUpdateChecker.releasesPageURLString == canonicalReleases)
+  let validTagURL = "\(canonicalReleases)/tag/v5.3.0"
+  let validLatestURL = "\(canonicalReleases)/latest"
+  precondition(AppUpdateChecker.isValidWhitelistedReleaseURL(canonicalReleases))
+  precondition(AppUpdateChecker.isValidWhitelistedReleaseURL(validLatestURL))
+  precondition(AppUpdateChecker.isValidWhitelistedReleaseURL(validTagURL))
+  precondition(
+    AppUpdateChecker.validatedReleaseURLString(
+      "\(httpsPrefix)/\(ghHost)/esmeralda-11/gemini-usage-menubar/RELEASES/TAG/v5.3.0/"
+    ) == validTagURL)
+  precondition(
+    AppUpdateChecker.validatedReleaseURLString(
+      "\(httpsPrefix)/\(ghHost)/esmeralda-11/gemini-usage-menubar/RELEASES/LATEST/"
+    ) == validLatestURL)
+  precondition(AppUpdateChecker.sanitizeReleaseTag(".") == nil)
+
+  let badURLs = [
+    "",
+    "javascript:alert(1)",
+    "\(httpPrefix)/\(ghHost)/\(slug)/releases/tag/v5.3.0",
+    "\(httpsPrefix)/evil.example.org/\(slug)/releases",
+    "\(httpsPrefix)/acct@\(ghHost)/\(slug)/releases",
+    "\(httpsPrefix)/\(ghHost):8443/\(slug)/releases",
+    "\(httpsPrefix)/\(ghHost)/\(slug)-evil/releases",
+    "\(httpsPrefix)/\(ghHost)/\(slug)",
+    "\(httpsPrefix)/\(ghHost)/\(slug)/issues/1",
+    "\(canonicalReleases)/download/v5.3.0/GeminiUsage.dmg",
+    "\(canonicalReleases)/new",
+    "\(canonicalReleases)/tag/v5.3.0/extra",
+    "\(canonicalReleases)/tag/\(upSeg)/\(upSeg)/other/repo",
+    "\(canonicalReleases)/tag/%2e%2e/evil",
+    "\(canonicalReleases)/tag/v5%2f..%2fevil",
+    "\(canonicalReleases)/tag/v5%5cevil",
+    "\(validTagURL)?redirect=evil",
+    "\(validTagURL)#frag",
+  ]
+  for bad in badURLs {
+    precondition(
+      !AppUpdateChecker.isValidWhitelistedReleaseURL(bad)
+        && AppUpdateChecker.validatedReleaseURLString(bad) == canonicalReleases,
+      "Expected URL whitelist to reject and fallback to canonical releases page for: \(bad)")
+  }
+
+  // C) Primary channel: rate-limit-free releases.atom 200 (multi-entry highest stable, prerelease skip, HTML summary + PII redaction), ETag 304 & 24h cooldown
+  let stateFile = tempRoot.appendingPathComponent("update-state-test.json")
+  let mock = MockUpdateTransport()
+  let fakeEmail = ["maintainer", "example.org"].joined(separator: "@")
+
+  mock.reset { req in
+    precondition(req.url == AppUpdateChecker.releasesFeedURL)
+    precondition(req.timeoutInterval == 8.0, "Expected 8s URLRequest timeout")
+    precondition(
+      req.value(forHTTPHeaderField: "Accept") == "application/atom+xml, application/xml;q=0.9")
+    precondition(req.value(forHTTPHeaderField: "User-Agent") == "GeminiUsageMenuBar/5.2.0")
+    precondition(req.value(forHTTPHeaderField: "If-None-Match") == nil)
+    let feed = makeTestAtomFeed(entries: [
+      (
+        tag: "v5.4.0-rc.1", title: "v5.4.0-rc.1 预发布",
+        href: "\(canonicalReleases)/tag/v5.4.0-rc.1", contentHTML: ""
+      ),
+      (
+        tag: "v5.2.1", title: "v5.2.1",
+        href: "\(canonicalReleases)/tag/v5.2.1", contentHTML: "&lt;p&gt;旧小版本&lt;/p&gt;"
+      ),
+      (
+        tag: "v5.3.0", title: "v5.3.0 新增更新提醒 \(fakeEmail)",
+        href: validTagURL,
+        contentHTML: "&lt;p&gt;支持免限流检测 &amp;amp; 联系 \(fakeEmail)&lt;/p&gt;"
+      ),
+    ])
+    return (200, ["ETag": "W/\"atom-530\""], feed)
+  }
+
+  let out1 = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: false, nowMs: now, stateURL: stateFile, transport: mock)
+  }
+  guard
+    case .updateAvailable(let ver1, let tag1, let url1, let sum1, let st1) = out1
+  else {
+    preconditionFailure("Expected updateAvailable for v5.3.0 from releases.atom, got \(out1)")
+  }
+  precondition(
+    ver1 == "5.3.0" && tag1 == "v5.3.0" && url1.absoluteString == validTagURL
+      && sum1 == "v5.3.0 新增更新提醒" && st1.etag == "W/\"atom-530\"" && st1.lastError == nil)
+
+  // Verify Atom HTML content summary fallback when title equals tag
+  let htmlSummaryFeed = makeTestAtomFeed(entries: [
+    (
+      tag: "v5.3.2", title: "v5.3.2", href: "\(canonicalReleases)/tag/v5.3.2",
+      contentHTML: "&lt;p&gt;修复代理限流 &amp;amp; 卡片对齐 \(fakeEmail)&lt;/p&gt;"
+    )
+  ])
+  if case .stable(let hv, let ht, _, let hsum) = AppUpdateChecker.parseReleasesFeedData(
+    htmlSummaryFeed)
+  {
+    precondition(hv == "5.3.2" && ht == "v5.3.2" && hsum == "修复代理限流 & 卡片对齐")
+  } else {
+    preconditionFailure("Expected HTML content summary extraction from Atom feed")
+  }
+
+  // Verify 0600 permissions, required schema keys & zero PII on disk
+  let perms = (try? fm.attributesOfItem(atPath: stateFile.path)[.posixPermissions] as? Int) ?? 0
+  precondition((perms & 0o777) == 0o600, "update-state.json must have 0600 permissions")
+  let rawStateText = (try? String(contentsOf: stateFile, encoding: .utf8)) ?? ""
+  precondition(!rawStateText.contains("@"), "update-state.json must never contain email PII")
+  for requiredKey in [
+    "schemaVersion", "etag", "checkedAtMs", "lastAttemptAtMs", "latestVersion", "releaseTag",
+    "releaseURL", "releaseSummary", "dismissedVersion", "lastError",
+  ] {
+    precondition(
+      rawStateText.contains("\"\(requiredKey)\""),
+      "update-state.json missing required key \(requiredKey)")
+  }
+
+  // 24h cooldown check: auto check at +23h59m skips network; auto check at +24h01m sends If-None-Match -> 304 Not Modified
+  mock.reset { _ in
+    preconditionFailure("Auto check within 24h cooldown must not touch network")
+  }
+  let skipped24h = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: false,
+      nowMs: now + 24 * 3600_000 - 60_000, stateURL: stateFile, transport: mock)
+  }
+  if case .skippedCooldown = skipped24h {
+    precondition(mock.recordedRequests.isEmpty)
+  } else {
+    preconditionFailure("Expected skippedCooldown within 24h")
+  }
+
+  let tAfter24h = now + 24 * 3600_000 + 60_000
+  mock.reset { req in
+    precondition(req.url == AppUpdateChecker.releasesFeedURL)
+    precondition(req.value(forHTTPHeaderField: "If-None-Match") == "W/\"atom-530\"")
+    return (304, ["ETag": "W/\"atom-530\""], Data())
+  }
+  let out304 = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: false, nowMs: tAfter24h, stateURL: stateFile,
+      transport: mock)
+  }
+  guard case .updateAvailable(let ver304, _, _, _, let st304) = out304 else {
+    preconditionFailure("Expected 304 Not Modified to preserve cached v5.3.0 update")
+  }
+  precondition(
+    ver304 == "5.3.0" && st304.checkedAtMs == tAfter24h && st304.lastAttemptAtMs == tAfter24h
+      && mock.recordedRequests.count == 1)
+
+  // Malicious href in Atom Feed must reject evil URL and sanitize to safe canonical tag URL (never evil host)
+  mock.reset { _ in
+    let feed = makeTestAtomFeed(entries: [
+      (
+        tag: "v5.3.1", title: "v5.3.1", href: "\(httpsPrefix)/evil.example.org/phish",
+        contentHTML: ""
+      )
+    ])
+    return (200, [:], feed)
+  }
+  let outMaliciousURL = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: true, nowMs: tAfter24h + 1000, stateURL: stateFile,
+      transport: mock)
+  }
+  if case .updateAvailable(let vMal, _, let uMal, _, let stMal) = outMaliciousURL {
+    let expectedSafeTag = "\(canonicalReleases)/tag/v5.3.1"
+    precondition(
+      vMal == "5.3.1" && uMal.absoluteString == expectedSafeTag
+        && stMal.releaseURL == expectedSafeTag)
+  } else {
+    preconditionFailure("Expected updateAvailable with sanitized safe GitHub tag URL")
+  }
+
+  // Unit check: API Release JSON parser rejects draft/prerelease & sanitizes malicious html_url
+  let evilAPIPayload = try! JSONSerialization.data(withJSONObject: [
+    "tag_name": "v5.3.1", "html_url": "\(httpsPrefix)/evil.example.org/phish",
+    "draft": false, "prerelease": false,
+  ])
+  if case .stable(let apiVer, _, let apiURL, _) = AppUpdateChecker.parseLatestReleaseData(
+    evilAPIPayload)
+  {
+    precondition(apiVer == "5.3.1" && apiURL == canonicalReleases)
+  } else {
+    preconditionFailure("Expected API Release JSON parser to sanitize malicious html_url")
+  }
+  for nonStablePayload in [
+    ["tag_name": "v5.9.0", "draft": true, "prerelease": false],
+    ["tag_name": "v5.9.0", "draft": false, "prerelease": true],
+    ["tag_name": "v5.9.0-rc.1", "draft": false, "prerelease": false],
+  ] as [[String: Any]] {
+    let data = try! JSONSerialization.data(withJSONObject: nonStablePayload)
+    precondition(
+      AppUpdateChecker.parseLatestReleaseData(data) == .ignoredNonStable,
+      "Draft/prerelease must be ignored by API release parser")
+  }
+
+  // D) Fallback channels: releases.atom failure -> API /releases/latest (no Atom ETag leaked!) -> 404 => /tags?per_page=20
+  let tagFallbackFile = tempRoot.appendingPathComponent("update-tags-fallback.json")
+  mock.reset { req in
+    if req.url == AppUpdateChecker.releasesFeedURL {
+      return (502, [:], Data("bad gateway".utf8))
+    }
+    precondition(
+      req.value(forHTTPHeaderField: "If-None-Match") == nil,
+      "API fallback must never send Atom feed ETag")
+    if req.url == AppUpdateChecker.latestReleaseAPIURL {
+      return (404, [:], Data(#"{"message":"Not Found"}"#.utf8))
+    }
+    precondition(req.url == AppUpdateChecker.tagsAPIURL)
+    let tagsPayload: [[String: Any]] = [
+      ["name": "v5.11.0-rc.1"],
+      ["name": "v5.2.1"],
+      ["name": "docs-snapshot"],
+      ["name": "v5.10.0"],
+      ["name": "v5.3.0-beta.2"],
+    ]
+    return (200, ["ETag": "W/\"tags-510\""], try JSONSerialization.data(withJSONObject: tagsPayload))
+  }
+  let outTags = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: false, nowMs: now, stateURL: tagFallbackFile,
+      transport: mock)
+  }
+  guard case .updateAvailable(let tagVer, let rawTag, let tagPageURL, _, let tagSt) = outTags else {
+    preconditionFailure("Expected fallback chain to find v5.10.0, got \(outTags)")
+  }
+  precondition(
+    mock.recordedRequests.count == 3 && tagVer == "5.10.0" && rawTag == "v5.10.0"
+      && tagPageURL.absoluteString == "\(canonicalReleases)/tag/v5.10.0" && tagSt.etag == nil)
+
+  // E) Honest failure reporting (timeout, offline, 403/429 rate limit, malformed payload) + 1h failure backoff
+  let errStateFile = tempRoot.appendingPathComponent("update-error.json")
+  let failScenarios: [(UpdateCheckFailureKind, MockUpdateTransport.Handler)] = [
+    (.timeout, { _ in throw URLError(.timedOut) }),
+    (.offline, { _ in throw URLError(.notConnectedToInternet) }),
+    (.rateLimited, { _ in (403, [:], Data(#"{"message":"API rate limit exceeded"}"#.utf8)) }),
+    (.rateLimited, { _ in (429, [:], Data()) }),
+    (.invalidPayload, { _ in (200, [:], Data("<html>blocked</html>".utf8)) }),
+  ]
+  var attemptClock = now
+  for (expectedKind, handler) in failScenarios {
+    attemptClock += 4000_000
+    mock.reset(handler)
+    let failOut = awaitOnMainRunLoop {
+      await AppUpdateChecker.performCheck(
+        currentVersion: "5.2.0", manual: true, nowMs: attemptClock, stateURL: errStateFile,
+        transport: mock)
+    }
+    guard case .failed(let actualKind, let msg, let stFail) = failOut else {
+      preconditionFailure("Failure \(expectedKind) must NEVER masquerade as upToDate: \(failOut)")
+    }
+    precondition(
+      actualKind == expectedKind && !msg.isEmpty && stFail.lastError != nil
+        && stFail.lastAttemptAtMs == attemptClock)
+  }
+
+  // Verify 1h failure backoff on auto check (59m skipped; manual check always bypasses)
+  mock.reset { _ in
+    preconditionFailure("Auto check within 1h failure backoff must not touch network")
+  }
+  let backoffSkipped = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: false, nowMs: attemptClock + 59 * 60_000,
+      stateURL: errStateFile, transport: mock)
+  }
+  if case .skippedCooldown = backoffSkipped {
+    precondition(mock.recordedRequests.isEmpty)
+  } else {
+    preconditionFailure("Expected 1h failure backoff to skip auto check at +59m")
+  }
+
+  mock.reset { req in
+    precondition(req.url == AppUpdateChecker.releasesFeedURL)
+    let feed = makeTestAtomFeed(entries: [
+      (tag: "v5.2.0", title: "v5.2.0", href: "\(canonicalReleases)/tag/v5.2.0", contentHTML: "")
+    ])
+    return (200, [:], feed)
+  }
+  // Manual check at +59m bypasses 1h failure backoff immediately
+  let manualBypass = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: true, nowMs: attemptClock + 59 * 60_000,
+      stateURL: errStateFile, transport: mock)
+  }
+  if case .upToDate(let curVer, let cleanSt) = manualBypass {
+    precondition(curVer == "5.2.0" && cleanSt.lastError == nil && mock.recordedRequests.count == 1)
+  } else {
+    preconditionFailure("Expected manual check to bypass failure backoff and succeed")
+  }
+
+  // F) UsageViewModel integration: visibleUpdateVersion, tooltip, dismissAvailableUpdate, manual check on dismissed version & higher version re-appearance
+  try? fm.removeItem(at: BridgePaths.updateStateURL)
+  let liveVM = UsageViewModel(chromeBaseDir: mockChromeDir, appVersion: "5.2.0")
+  var menuBarUpdateCount = 0
+  liveVM.onMenuBarNeedsUpdate = { menuBarUpdateCount += 1 }
+  precondition(liveVM.visibleUpdateVersion == nil && liveVM.updateNoticeText == nil)
+  precondition(!liveVM.statusBarTooltipText.contains("可更新"))
+
+  mock.reset { _ in
+    let feed = makeTestAtomFeed(entries: [
+      (tag: "v5.3.0", title: "v5.3.0 正式发布", href: validTagURL, contentHTML: "")
+    ])
+    return (200, ["ETag": "\"vm-530\""], feed)
+  }
+  let vmOut1 = awaitOnMainRunLoop {
+    await liveVM.performManualUpdateCheck(transport: mock)
+  }
+  precondition(!liveVM.isCheckingUpdate)
+  guard case .some(.updateAvailable(let vmVer1, _, _, _, _)) = vmOut1 else {
+    preconditionFailure("Expected ViewModel manual check to find v5.3.0")
+  }
+  precondition(
+    vmVer1 == "5.3.0" && liveVM.visibleUpdateVersion == "5.3.0"
+      && liveVM.updateNoticeText == "发现新版本 v5.3.0"
+      && liveVM.statusBarTooltipText.contains("可更新 v5.3.0")
+      && menuBarUpdateCount >= 1)
+
+  // Dismiss v5.3.0 -> Popover banner & tooltip clear, persisted on disk, but manual check STILL reports v5.3.0!
+  liveVM.dismissAvailableUpdate()
+  precondition(
+    liveVM.visibleUpdateVersion == nil && liveVM.updateNoticeText == nil
+      && liveVM.anyNewUpdateVersion == "5.3.0"
+      && !liveVM.statusBarTooltipText.contains("可更新")
+      && AppUpdateChecker.loadState().dismissedVersion == "5.3.0")
+
+  let vmOutDismissedManual = awaitOnMainRunLoop {
+    await liveVM.performManualUpdateCheck(transport: mock)
+  }
+  guard case .some(.updateAvailable(let vmVerStill, _, _, _, _)) = vmOutDismissedManual else {
+    preconditionFailure("Manual check must still surface dismissed version v5.3.0")
+  }
+  precondition(
+    vmVerStill == "5.3.0" && liveVM.visibleUpdateVersion == nil,
+    "Manual check surfaces dismissed v5.3.0 in alert while keeping passive banner dismissed")
+
+  // Higher version v5.4.0 arrives -> automatically re-appears!
+  mock.reset { _ in
+    let feed = makeTestAtomFeed(entries: [
+      (
+        tag: "v5.4.0", title: "v5.4.0", href: "\(canonicalReleases)/tag/v5.4.0", contentHTML: ""
+      )
+    ])
+    return (200, ["ETag": "\"vm-540\""], feed)
+  }
+  _ = awaitOnMainRunLoop {
+    await liveVM.performManualUpdateCheck(transport: mock)
+  }
+  precondition(
+    liveVM.visibleUpdateVersion == "5.4.0"
+      && liveVM.updateNoticeText == "发现新版本 v5.4.0"
+      && liveVM.statusBarTooltipText.contains("可更新 v5.4.0"),
+    "Newer version v5.4.0 must automatically restore update prompt after v5.3.0 was dismissed")
+
+  // G) Hardening regressions: in-flight dismiss TOCTOU guard, uncached 304 rejection, XML depth isolation, HTML double-unescape guard & 1MB response cap
+  // 1. Uncached HTTP 304 (when prev.etag == nil / checkedAtMs == 0) must NEVER masquerade as upToDate
+  let uncached304File = tempRoot.appendingPathComponent("update-uncached-304.json")
+  mock.reset { req in
+    if req.url == AppUpdateChecker.releasesFeedURL {
+      precondition(req.value(forHTTPHeaderField: "If-None-Match") == nil)
+      return (304, [:], Data())
+    }
+    return (503, [:], Data())
+  }
+  let outUncached304 = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: true, nowMs: now, stateURL: uncached304File, transport: mock)
+  }
+  guard case .failed(let kind304, _, let stUncached) = outUncached304 else {
+    preconditionFailure("Uncached 304 must never masquerade as upToDate: \(outUncached304)")
+  }
+  precondition(kind304 == .httpError && stUncached.checkedAtMs == 0)
+
+  // 2. TOCTOU race guard: user dismisses v5.3.0 WHILE an HTTP check is in-flight -> must NOT clobber dismissedVersion
+  let raceStateFile = tempRoot.appendingPathComponent("update-toctou.json")
+  let initialOld = UpdateState(
+    etag: "W/\"old-530\"", checkedAtMs: now - 25 * 3600_000, lastAttemptAtMs: now - 25 * 3600_000,
+    latestVersion: "5.3.0", releaseTag: "v5.3.0", releaseURL: validTagURL, dismissedVersion: nil)
+  AppUpdateChecker.saveState(initialOld, to: raceStateFile)
+  mock.reset { _ in
+    // Simulate user clicking dismiss (x) on v5.3.0 while the HTTP request is in flight!
+    AppUpdateChecker.saveState(initialOld.withDismissedVersion("5.3.0"), to: raceStateFile)
+    return (304, ["ETag": "W/\"old-530\""], Data())
+  }
+  let raceOut = awaitOnMainRunLoop {
+    await AppUpdateChecker.performCheck(
+      currentVersion: "5.2.0", manual: false, nowMs: now, stateURL: raceStateFile, transport: mock)
+  }
+  guard case .updateAvailable(_, _, _, _, let raceSt) = raceOut else {
+    preconditionFailure("Expected renewed 304 state in TOCTOU test")
+  }
+  precondition(
+    raceSt.dismissedVersion == "5.3.0"
+      && AppUpdateChecker.loadState(from: raceStateFile).dismissedVersion == "5.3.0"
+      && raceSt.availableNewVersion(currentVersion: "5.2.0", includeDismissed: false) == nil,
+    "In-flight update check must preserve concurrent dismissedVersion written to disk")
+
+  // 3. XML direct-child depth isolation & HTML entity non-double-unescaping
+  let nestedXML = Data(
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>tag:\(ghHost),2008:Repository/1487175092/v5.3.5</id>
+        <link rel="alternate" type="text/html" href="\(canonicalReleases)/tag/v5.3.5"/>
+        <title>v5.3.5</title>
+        <author><name>bot</name><title>WRONG_NESTED_TITLE</title></author>
+        <content type="html">&lt;p&gt;支持 &amp;amp;lt;tag&amp;amp;gt; &amp;mdash; 正常转义&lt;/p&gt;</content>
+      </entry>
+    </feed>
+    """.utf8)
+  if case .stable(let nv, let nt, _, let nsum) = AppUpdateChecker.parseReleasesFeedData(nestedXML) {
+    precondition(
+      nv == "5.3.5" && nt == "v5.3.5" && nsum == "支持 &lt;tag&gt; — 正常转义",
+      "Nested <author><title> must not pollute entry title and &amp;lt; must not double-decode: got \(String(describing: nsum))")
+  } else {
+    preconditionFailure("Expected nested XML test to parse cleanly")
+  }
+
+  // 4. Response size cap (> 1 MB must return invalidPayload safely)
+  let hugeData = Data(repeating: 0x20, count: AppUpdateChecker.maxResponseBytes + 1)
+  if case .invalidPayload = AppUpdateChecker.parseReleasesFeedData(hugeData),
+    case .invalidPayload = AppUpdateChecker.parseLatestReleaseData(hugeData),
+    case .invalidPayload = AppUpdateChecker.parseTagsData(hugeData)
+  {
+    // Pass
+  } else {
+    preconditionFailure("Oversized remote payloads (> 1 MB) must be rejected as invalidPayload")
+  }
+
+  // Coexistence check in preview ViewModel: extension drift + new version simultaneously active
+  let vmCoexist = UsageViewModel(
+    previewSnapshot: UsageSnapshot(
+      status: "ok", updatedAtMs: now - 20_000, lastAttemptAtMs: now - 20_000,
+      cooldownUntilMs: 0, backoffUntilMs: 0, planTier: "ULTRA", items: activeItems,
+      summaryLines: [], errorCode: nil, errorText: nil, source: "silent_tab"),
+    previewConnected: true, previewNowMs: now, previewExtVersion: "5.1.0",
+    previewAppVersion: "5.2.0",
+    previewUpdateState: UpdateState(
+      checkedAtMs: now, lastAttemptAtMs: now, latestVersion: "5.3.0", releaseTag: "v5.3.0",
+      releaseURL: validTagURL)
+  )
+  precondition(
+    vmCoexist.hasExtensionVersionDrift && vmCoexist.visibleUpdateVersion == "5.3.0"
+      && vmCoexist.extensionDriftNoticeText != nil && vmCoexist.updateNoticeText == "发现新版本 v5.3.0")
+}
+#endif

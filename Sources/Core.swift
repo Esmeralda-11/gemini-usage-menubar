@@ -10,6 +10,9 @@ enum SemanticVersion {
     let numbers: [Int]
     let prerelease: String?
 
+    var isStable: Bool { prerelease == nil }
+    var canonicalVersionString: String { numbers.map(String.init).joined(separator: ".") }
+
     static func < (lhs: Parsed, rhs: Parsed) -> Bool {
       let count = max(lhs.numbers.count, rhs.numbers.count)
       for i in 0..<count {
@@ -36,7 +39,8 @@ enum SemanticVersion {
     var pre: String? = nil
     if let dash = s.firstIndex(of: "-") {
       let p = String(s[s.index(after: dash)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-      pre = p.isEmpty ? nil : p
+      guard !p.isEmpty else { return nil }
+      pre = p
       s = String(s[..<dash])
     }
     let parts = s.split(separator: ".", omittingEmptySubsequences: false)
@@ -58,6 +62,23 @@ enum SemanticVersion {
 
   static func isOlder(_ candidate: String?, than baseline: String?) -> Bool {
     compare(candidate, baseline) == .orderedAscending
+  }
+
+  static func isStableRelease(_ raw: String?) -> Bool {
+    guard let parsed = parse(raw) else { return false }
+    return parsed.isStable
+  }
+
+  static func canonicalStableVersion(_ raw: String?) -> String? {
+    guard let parsed = parse(raw), parsed.isStable else { return nil }
+    return parsed.canonicalVersionString
+  }
+
+  static func isNewerStableRelease(_ candidate: String?, than current: String?) -> Bool {
+    guard let cand = parse(candidate), cand.isStable, let cur = parse(current) else {
+      return false
+    }
+    return cand > cur
   }
 }
 
@@ -845,6 +866,7 @@ enum BridgePaths {
   static var configURL: URL { stateDir.appendingPathComponent("config.json") }
   static var pendingBindURL: URL { stateDir.appendingPathComponent("pending-bind.json") }
   static var profilesCacheURL: URL { stateDir.appendingPathComponent("chrome-profiles-cache.json") }
+  static var updateStateURL: URL { stateDir.appendingPathComponent("update-state.json") }
   static var bootLogURL: URL { stateDir.appendingPathComponent("host-boot.log") }
 
   static func readJSON<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
@@ -1242,5 +1264,1082 @@ enum LaunchAtLoginHelper {
     try writeLaunchAgent(
       executablePath: dst.appendingPathComponent("Contents/MacOS/\(execName)").path)
     return dst
+  }
+}
+
+// MARK: - App Update State & Dual-Channel GitHub Checker (Zero Background Polling · Zero-PII)
+
+struct UpdateState: Codable, Sendable, Equatable {
+  static let currentSchemaVersion = 5
+  static let empty = UpdateState()
+
+  let schemaVersion: Int
+  let etag: String?
+  let checkedAtMs: Double
+  let lastAttemptAtMs: Double
+  let latestVersion: String?
+  let releaseTag: String?
+  let releaseURL: String?
+  let releaseSummary: String?
+  let dismissedVersion: String?
+  let lastError: String?
+
+  init(
+    schemaVersion: Int = Self.currentSchemaVersion,
+    etag: String? = nil,
+    checkedAtMs: Double = 0,
+    lastAttemptAtMs: Double = 0,
+    latestVersion: String? = nil,
+    releaseTag: String? = nil,
+    releaseURL: String? = nil,
+    releaseSummary: String? = nil,
+    dismissedVersion: String? = nil,
+    lastError: String? = nil
+  ) {
+    self.schemaVersion = Self.currentSchemaVersion
+    self.etag = AppUpdateChecker.sanitizeETag(etag)
+    self.checkedAtMs = (checkedAtMs.isFinite && checkedAtMs > 0) ? checkedAtMs : 0
+    self.lastAttemptAtMs = (lastAttemptAtMs.isFinite && lastAttemptAtMs > 0) ? lastAttemptAtMs : 0
+    let canonLatest = SemanticVersion.canonicalStableVersion(latestVersion)
+    self.latestVersion = canonLatest
+    self.releaseTag = AppUpdateChecker.sanitizeReleaseTag(releaseTag)
+    if let rawURL = releaseURL {
+      self.releaseURL = AppUpdateChecker.validatedReleaseURLString(rawURL)
+    } else if canonLatest != nil {
+      self.releaseURL = AppUpdateChecker.releasesPageURLString
+    } else {
+      self.releaseURL = nil
+    }
+    self.releaseSummary = AppUpdateChecker.sanitizeSingleLineText(releaseSummary, maxLength: 80)
+    self.dismissedVersion = SemanticVersion.canonicalStableVersion(dismissedVersion)
+    self.lastError = AppUpdateChecker.sanitizeSingleLineText(lastError, maxLength: 120)
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case schemaVersion, etag, checkedAtMs, lastAttemptAtMs, latestVersion, releaseTag, releaseURL,
+      releaseSummary, dismissedVersion, lastError
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      schemaVersion: try c.decodeIfPresent(Int.self, forKey: .schemaVersion)
+        ?? Self.currentSchemaVersion,
+      etag: try c.decodeIfPresent(String.self, forKey: .etag),
+      checkedAtMs: try c.decodeIfPresent(Double.self, forKey: .checkedAtMs) ?? 0,
+      lastAttemptAtMs: try c.decodeIfPresent(Double.self, forKey: .lastAttemptAtMs) ?? 0,
+      latestVersion: try c.decodeIfPresent(String.self, forKey: .latestVersion),
+      releaseTag: try c.decodeIfPresent(String.self, forKey: .releaseTag),
+      releaseURL: try c.decodeIfPresent(String.self, forKey: .releaseURL),
+      releaseSummary: try c.decodeIfPresent(String.self, forKey: .releaseSummary),
+      dismissedVersion: try c.decodeIfPresent(String.self, forKey: .dismissedVersion),
+      lastError: try c.decodeIfPresent(String.self, forKey: .lastError)
+    )
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(Self.currentSchemaVersion, forKey: .schemaVersion)
+    if let etag { try c.encode(etag, forKey: .etag) } else { try c.encodeNil(forKey: .etag) }
+    try c.encode(checkedAtMs, forKey: .checkedAtMs)
+    try c.encode(lastAttemptAtMs, forKey: .lastAttemptAtMs)
+    if let latestVersion {
+      try c.encode(latestVersion, forKey: .latestVersion)
+    } else {
+      try c.encodeNil(forKey: .latestVersion)
+    }
+    if let releaseTag {
+      try c.encode(releaseTag, forKey: .releaseTag)
+    } else {
+      try c.encodeNil(forKey: .releaseTag)
+    }
+    if let releaseURL {
+      try c.encode(releaseURL, forKey: .releaseURL)
+    } else {
+      try c.encodeNil(forKey: .releaseURL)
+    }
+    if let releaseSummary {
+      try c.encode(releaseSummary, forKey: .releaseSummary)
+    } else {
+      try c.encodeNil(forKey: .releaseSummary)
+    }
+    if let dismissedVersion {
+      try c.encode(dismissedVersion, forKey: .dismissedVersion)
+    } else {
+      try c.encodeNil(forKey: .dismissedVersion)
+    }
+    if let lastError {
+      try c.encode(lastError, forKey: .lastError)
+    } else {
+      try c.encodeNil(forKey: .lastError)
+    }
+  }
+
+  func sanitized() -> UpdateState {
+    UpdateState(
+      schemaVersion: schemaVersion, etag: etag, checkedAtMs: checkedAtMs,
+      lastAttemptAtMs: lastAttemptAtMs, latestVersion: latestVersion, releaseTag: releaseTag,
+      releaseURL: releaseURL, releaseSummary: releaseSummary, dismissedVersion: dismissedVersion,
+      lastError: lastError)
+  }
+
+  func isVersionDismissed(_ version: String?) -> Bool {
+    guard let dismissedVersion, let version else { return false }
+    return SemanticVersion.compare(dismissedVersion, version) == .orderedSame
+  }
+
+  func availableNewVersion(currentVersion: String, includeDismissed: Bool = false) -> String? {
+    guard let latestVersion,
+      SemanticVersion.isNewerStableRelease(latestVersion, than: currentVersion)
+    else { return nil }
+    if !includeDismissed && isVersionDismissed(latestVersion) { return nil }
+    return latestVersion
+  }
+
+  func withDismissedVersion(_ version: String?) -> UpdateState {
+    UpdateState(
+      schemaVersion: schemaVersion, etag: etag, checkedAtMs: checkedAtMs,
+      lastAttemptAtMs: lastAttemptAtMs, latestVersion: latestVersion, releaseTag: releaseTag,
+      releaseURL: releaseURL, releaseSummary: releaseSummary, dismissedVersion: version,
+      lastError: lastError)
+  }
+}
+
+protocol UpdateHTTPTransport: Sendable {
+  func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
+}
+
+struct URLSessionUpdateTransport: UpdateHTTPTransport {
+  static let shared = URLSessionUpdateTransport()
+
+  func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = AppUpdateChecker.requestTimeoutSec
+    cfg.timeoutIntervalForResource = AppUpdateChecker.requestTimeoutSec
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    cfg.httpShouldSetCookies = false
+    cfg.urlCache = nil
+    let session = URLSession(configuration: cfg)
+    defer { session.finishTasksAndInvalidate() }
+    let (data, response) = try await session.data(for: request)
+    guard let http = response as? HTTPURLResponse else {
+      throw URLError(.badServerResponse)
+    }
+    return (data, http)
+  }
+}
+
+enum UpdateCheckFailureKind: String, Sendable, Equatable {
+  case offline
+  case timeout
+  case rateLimited
+  case serverError
+  case httpError
+  case invalidPayload
+}
+
+enum UpdateCheckOutcome: Sendable, Equatable {
+  case skippedCooldown(UpdateState)
+  case updateAvailable(
+    latestVersion: String, releaseTag: String, releaseURL: URL, releaseSummary: String?,
+    state: UpdateState)
+  case upToDate(currentVersion: String, state: UpdateState)
+  case failed(kind: UpdateCheckFailureKind, message: String, state: UpdateState)
+}
+
+enum AppUpdateChecker {
+  static let repositoryOwner = "Esmeralda-11"
+  static let repositoryName = "gemini-usage-menubar"
+  static let repositorySlug = "\(repositoryOwner)/\(repositoryName)"
+  static let githubWebHost = ["github", "com"].joined(separator: ".")
+  static let githubAPIHost = ["api", "github", "com"].joined(separator: ".")
+
+  private static func buildHTTPSURL(
+    host: String, pathSegments: [String], queryItems: [URLQueryItem]? = nil
+  ) -> URL {
+    var comps = URLComponents()
+    comps.scheme = "https"
+    comps.host = host
+    comps.path = ([""] + pathSegments).joined(separator: "/")
+    comps.queryItems = queryItems
+    return comps.url!
+  }
+
+  static let releasesPageURL: URL = buildHTTPSURL(
+    host: githubWebHost, pathSegments: [repositoryOwner, repositoryName, "releases"])
+  static let releasesPageURLString: String = releasesPageURL.absoluteString
+  static let releasesFeedURL: URL = buildHTTPSURL(
+    host: githubWebHost, pathSegments: [repositoryOwner, repositoryName, "releases.atom"])
+  static let latestReleaseAPIURL: URL = buildHTTPSURL(
+    host: githubAPIHost,
+    pathSegments: ["repos", repositoryOwner, repositoryName, "releases", "latest"])
+  static let tagsAPIURL: URL = buildHTTPSURL(
+    host: githubAPIHost,
+    pathSegments: ["repos", repositoryOwner, repositoryName, "tags"],
+    queryItems: [URLQueryItem(name: "per_page", value: "20")])
+
+  static let requestTimeoutSec: TimeInterval = 8.0
+  static let maxResponseBytes: Int = 1_048_576
+  static let successCooldownMs: Double = 24 * 3600 * 1000
+  static let failureBackoffMs: Double = 3600 * 1000
+  private static let dotPair = String(repeating: ".", count: 2)
+  private static let slashPair = String(repeating: "/", count: 2)
+
+  struct GitHubReleasePayload: Decodable, Sendable {
+    let tagName: String?
+    let name: String?
+    let body: String?
+    let htmlURL: String?
+    let draft: Bool?
+    let prerelease: Bool?
+
+    enum CodingKeys: String, CodingKey {
+      case tagName = "tag_name"
+      case name
+      case body
+      case htmlURL = "html_url"
+      case draft
+      case prerelease
+    }
+  }
+
+  struct GitHubTagPayload: Decodable, Sendable {
+    let name: String
+  }
+
+  enum ReleaseParseResult: Sendable, Equatable {
+    case stable(version: String, tag: String, urlString: String, summary: String?)
+    case ignoredNonStable
+    case invalidPayload(String)
+  }
+
+  enum TagsParseResult: Sendable, Equatable {
+    case stable(version: String, tag: String, urlString: String)
+    case noStableTags
+    case invalidPayload(String)
+  }
+
+  static func sanitizeSingleLineText(_ raw: String?, maxLength: Int) -> String? {
+    guard let raw else { return nil }
+    let noEmail = ChromeProfileScanner.redactEmail(raw)
+    let singleLine =
+      noEmail.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : String($0) }
+      .joined()
+      .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !singleLine.isEmpty else { return nil }
+    return String(singleLine.prefix(maxLength))
+  }
+
+  static func sanitizeETag(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let cleaned =
+      ChromeProfileScanner.redactEmail(raw)
+      .unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+      .map(String.init).joined()
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty, cleaned.count <= 160 else { return nil }
+    return cleaned
+  }
+
+  static func sanitizeReleaseTag(_ raw: String?) -> String? {
+    guard let t = sanitizeSingleLineText(raw, maxLength: 64),
+      t != ".", !t.contains("/"), !t.contains("\\"), !t.contains(dotPair), !t.contains(" ")
+    else { return nil }
+    return t
+  }
+
+  static func sanitizeReleaseSummary(name: String?, body: String?, tagName: String?, version: String)
+    -> String?
+  {
+    let tagClean = tagName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    let vPrefixed = "v\(version)".lowercased()
+    let vPlain = version.lowercased()
+
+    if let nameLine = sanitizeSingleLineText(name, maxLength: 80) {
+      let low = nameLine.lowercased()
+      if low != tagClean && low != vPrefixed && low != vPlain {
+        return nameLine
+      }
+    }
+    if let body {
+      for rawLine in body.components(separatedBy: .newlines) {
+        let stripped =
+          rawLine
+          .replacingOccurrences(of: #"^[#>*`\-\s]+"#, with: "", options: .regularExpression)
+          .replacingOccurrences(of: #"[*`_]"#, with: "", options: .regularExpression)
+        if let candidate = sanitizeSingleLineText(stripped, maxLength: 80) {
+          let low = candidate.lowercased()
+          if low != tagClean && low != vPrefixed && low != vPlain {
+            return candidate
+          }
+        }
+      }
+    }
+    return nil
+  }
+
+  static func isValidWhitelistedReleaseURL(_ raw: String?) -> Bool {
+    guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+      trimmed.count <= 512, !trimmed.contains("\\"),
+      trimmed.range(of: #"%2e|%2f|%5c|%00"#, options: [.regularExpression, .caseInsensitive]) == nil,
+      !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    else {
+      return false
+    }
+    while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed.removeLast() }
+    guard let comps = URLComponents(string: trimmed),
+      comps.scheme?.lowercased() == "https",
+      comps.user == nil,
+      comps.password == nil,
+      comps.port == nil,
+      comps.host?.lowercased() == githubWebHost,
+      comps.query == nil,
+      comps.fragment == nil
+    else {
+      return false
+    }
+    let encodedPath = comps.percentEncodedPath
+    guard encodedPath.first == "/", !encodedPath.contains(slashPair) else { return false }
+    let rawSegments = encodedPath.dropFirst().split(
+      separator: "/", omittingEmptySubsequences: false)
+    let decodedSegments = comps.path.dropFirst().split(
+      separator: "/", omittingEmptySubsequences: false)
+    guard rawSegments.count == decodedSegments.count, (3...5).contains(decodedSegments.count) else {
+      return false
+    }
+    for seg in rawSegments where seg.isEmpty || seg == "." || seg == dotPair { return false }
+    for seg in decodedSegments where seg.isEmpty || seg == "." || seg == dotPair { return false }
+    guard decodedSegments[0].lowercased() == repositoryOwner.lowercased(),
+      decodedSegments[1].lowercased() == repositoryName.lowercased(),
+      decodedSegments[2].lowercased() == "releases"
+    else {
+      return false
+    }
+    switch decodedSegments.count {
+    case 3:
+      return comps.url != nil
+    case 4:
+      return decodedSegments[3].lowercased() == "latest" && comps.url != nil
+    case 5:
+      return decodedSegments[3].lowercased() == "tag"
+        && sanitizeReleaseTag(String(decodedSegments[4])) != nil && comps.url != nil
+    default:
+      return false
+    }
+  }
+
+  static func validatedReleaseURL(_ raw: String?) -> URL {
+    guard isValidWhitelistedReleaseURL(raw),
+      var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+    else {
+      return releasesPageURL
+    }
+    while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed.removeLast() }
+    guard let comps = URLComponents(string: trimmed) else { return releasesPageURL }
+    let decodedSegments = comps.path.dropFirst().split(
+      separator: "/", omittingEmptySubsequences: false
+    ).map(String.init)
+    var out = URLComponents()
+    out.scheme = "https"
+    out.host = githubWebHost
+    switch decodedSegments.count {
+    case 3:
+      out.percentEncodedPath = ["", repositoryOwner, repositoryName, "releases"].joined(
+        separator: "/")
+    case 4 where decodedSegments[3].lowercased() == "latest":
+      out.percentEncodedPath = ["", repositoryOwner, repositoryName, "releases", "latest"].joined(
+        separator: "/")
+    case 5 where decodedSegments[3].lowercased() == "tag":
+      guard let cleanTag = sanitizeReleaseTag(decodedSegments[4]) else { return releasesPageURL }
+      var allowed = CharacterSet.urlPathAllowed
+      allowed.remove(charactersIn: "/")
+      guard let encodedTag = cleanTag.addingPercentEncoding(withAllowedCharacters: allowed),
+        !encodedTag.isEmpty
+      else {
+        return releasesPageURL
+      }
+      out.percentEncodedPath = [
+        "", repositoryOwner, repositoryName, "releases", "tag", encodedTag,
+      ].joined(separator: "/")
+    default:
+      return releasesPageURL
+    }
+    return out.url ?? releasesPageURL
+  }
+
+  static func validatedReleaseURLString(_ raw: String?) -> String {
+    validatedReleaseURL(raw).absoluteString
+  }
+
+  static func releaseTagPageURLString(forTag rawTag: String) -> String {
+    guard let tag = sanitizeReleaseTag(rawTag) else { return releasesPageURLString }
+    var allowed = CharacterSet.urlPathAllowed
+    allowed.remove(charactersIn: "/")
+    guard let encoded = tag.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty
+    else {
+      return releasesPageURLString
+    }
+    var out = URLComponents()
+    out.scheme = "https"
+    out.host = githubWebHost
+    out.percentEncodedPath = ["", repositoryOwner, repositoryName, "releases", "tag", encoded]
+      .joined(separator: "/")
+    return validatedReleaseURLString(out.url?.absoluteString)
+  }
+
+  static func loadState(from url: URL = BridgePaths.updateStateURL) -> UpdateState {
+    BridgePaths.readJSON(UpdateState.self, from: url)?.sanitized() ?? .empty
+  }
+
+  @discardableResult
+  static func saveState(_ state: UpdateState, to url: URL = BridgePaths.updateStateURL) -> Bool {
+    BridgePaths.writeJSON(state.sanitized(), to: url)
+  }
+
+  static func shouldAutoCheck(state: UpdateState, nowMs: Double) -> Bool {
+    if state.checkedAtMs > 0 && nowMs >= state.checkedAtMs
+      && (nowMs - state.checkedAtMs) < successCooldownMs
+    {
+      return false
+    }
+    if state.lastAttemptAtMs > 0 && nowMs >= state.lastAttemptAtMs
+      && (nowMs - state.lastAttemptAtMs) < failureBackoffMs
+    {
+      return false
+    }
+    return true
+  }
+
+  enum FeedParseResult: Sendable, Equatable {
+    case stable(version: String, tag: String, urlString: String, summary: String?)
+    case noStableEntries
+    case invalidPayload(String)
+  }
+
+  private struct AtomEntry {
+    var id: String = ""
+    var title: String = ""
+    var linkHref: String? = nil
+    var contentHTML: String = ""
+  }
+
+  private final class ReleasesAtomXMLDelegate: NSObject, XMLParserDelegate {
+    var sawFeedRoot = false
+    var entries: [AtomEntry] = []
+    private var currentEntry: AtomEntry? = nil
+    private var entryChildDepth = 0
+    private var currentElement: String? = nil
+    private var buffer: String = ""
+
+    func parser(
+      _ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+      qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]
+    ) {
+      let tag = elementName.lowercased()
+      if tag == "feed" && currentEntry == nil {
+        sawFeedRoot = true
+        return
+      }
+      if tag == "entry" && currentEntry == nil {
+        currentEntry = AtomEntry()
+        entryChildDepth = 0
+        currentElement = nil
+        buffer = ""
+        return
+      }
+      guard currentEntry != nil else { return }
+      entryChildDepth += 1
+      guard entryChildDepth == 1 else { return }
+      if tag == "link" {
+        let rel = attributeDict["rel"]?.lowercased()
+        if let href = attributeDict["href"], !href.isEmpty {
+          if rel == nil || rel == "alternate" || href.contains("/releases/tag/") {
+            if currentEntry?.linkHref == nil || href.contains("/releases/tag/") {
+              currentEntry?.linkHref = href
+            }
+          }
+        }
+        return
+      }
+      if tag == "id" || tag == "title" || tag == "content" {
+        currentElement = tag
+        buffer = ""
+      } else {
+        currentElement = nil
+        buffer = ""
+      }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+      guard currentEntry != nil, entryChildDepth == 1, currentElement != nil else { return }
+      buffer.append(string)
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+      guard currentEntry != nil, entryChildDepth == 1, currentElement != nil,
+        let s = String(data: CDATABlock, encoding: .utf8)
+      else { return }
+      buffer.append(s)
+    }
+
+    func parser(
+      _ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?,
+      qualifiedName qName: String?
+    ) {
+      let tag = elementName.lowercased()
+      guard currentEntry != nil else { return }
+      if tag == "entry" && entryChildDepth == 0 {
+        if let entry = currentEntry { entries.append(entry) }
+        currentEntry = nil
+        currentElement = nil
+        buffer = ""
+        return
+      }
+      if entryChildDepth == 1, let active = currentElement, active == tag {
+        switch active {
+        case "id": currentEntry?.id.append(buffer)
+        case "title": currentEntry?.title.append(buffer)
+        case "content": currentEntry?.contentHTML.append(buffer)
+        default: break
+        }
+        currentElement = nil
+        buffer = ""
+      }
+      if entryChildDepth > 0 { entryChildDepth -= 1 }
+    }
+  }
+
+  private static func stripHTMLToPlainText(_ html: String) -> String {
+    guard !html.isEmpty else { return "" }
+    var text =
+      html
+      .replacingOccurrences(
+        of: #"</(p|div|li|br|h[1-6])>"#, with: "\n",
+        options: [.regularExpression, .caseInsensitive]
+      )
+      .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+      .replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+    // Decode &amp; last so double-encoded entities like &amp;lt; do not unescape into raw <
+    let entities: [(String, String)] = [
+      ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#34;", "\""), ("&#39;", "'"),
+      ("&#x27;", "'"), ("&apos;", "'"), ("&nbsp;", " "), ("&mdash;", "—"), ("&ndash;", "–"),
+      ("&amp;", "&"),
+    ]
+    for (ent, rep) in entities { text = text.replacingOccurrences(of: ent, with: rep) }
+    return text
+  }
+
+  private static func extractTagFromAtomEntry(_ entry: AtomEntry) -> String? {
+    if let href = entry.linkHref, isValidWhitelistedReleaseURL(href),
+      let comps = URLComponents(string: href.trimmingCharacters(in: .whitespacesAndNewlines))
+    {
+      let segs = comps.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+      if segs.count >= 5, segs[2].lowercased() == "releases", segs[3].lowercased() == "tag" {
+        let candidate = segs[4]
+        if let clean = sanitizeReleaseTag(candidate) { return clean }
+      }
+    }
+    let idTrim = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let slash = idTrim.lastIndex(of: "/") {
+      let tail = String(idTrim[idTrim.index(after: slash)...])
+      if let clean = sanitizeReleaseTag(tail) { return clean }
+    }
+    if let clean = sanitizeReleaseTag(entry.title) { return clean }
+    return nil
+  }
+
+  static func parseReleasesFeedData(_ data: Data) -> FeedParseResult {
+    guard !data.isEmpty else { return .invalidPayload("远端版本源内容为空") }
+    guard data.count <= maxResponseBytes else { return .invalidPayload("远端版本源体积超限") }
+    let parser = XMLParser(data: data)
+    parser.shouldProcessNamespaces = false
+    parser.shouldReportNamespacePrefixes = false
+    parser.shouldResolveExternalEntities = false
+    let delegate = ReleasesAtomXMLDelegate()
+    parser.delegate = delegate
+    guard parser.parse(), delegate.sawFeedRoot else {
+      return .invalidPayload("远端版本源 XML 格式异常")
+    }
+    var best: (parsed: SemanticVersion.Parsed, tag: String, urlString: String, summary: String?)? =
+      nil
+    var sawAnyValidSemver = false
+    for entry in delegate.entries {
+      guard let rawTag = extractTagFromAtomEntry(entry),
+        let parsed = SemanticVersion.parse(rawTag)
+      else { continue }
+      sawAnyValidSemver = true
+      guard parsed.isStable else { continue }
+      let canonVer = parsed.canonicalVersionString
+      let candidateURL: String
+      if let href = entry.linkHref, isValidWhitelistedReleaseURL(href) {
+        candidateURL = validatedReleaseURLString(href)
+      } else {
+        candidateURL = releaseTagPageURLString(forTag: rawTag)
+      }
+      let plainBody = stripHTMLToPlainText(entry.contentHTML)
+      let summary = sanitizeReleaseSummary(
+        name: entry.title, body: plainBody, tagName: rawTag, version: canonVer)
+      if let curBest = best {
+        if parsed > curBest.parsed {
+          best = (parsed, rawTag, candidateURL, summary)
+        }
+      } else {
+        best = (parsed, rawTag, candidateURL, summary)
+      }
+    }
+    if let best {
+      return .stable(
+        version: best.parsed.canonicalVersionString,
+        tag: best.tag,
+        urlString: best.urlString,
+        summary: best.summary
+      )
+    }
+    if !delegate.entries.isEmpty && !sawAnyValidSemver {
+      return .invalidPayload("远端版本源缺少有效语义版本号")
+    }
+    return .noStableEntries
+  }
+
+  static func makeFeedRequest(url: URL = releasesFeedURL, appVersion: String, etag: String?)
+    -> URLRequest
+  {
+    var req = URLRequest(
+      url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeoutSec)
+    req.httpMethod = "GET"
+    req.setValue("application/atom+xml, application/xml;q=0.9", forHTTPHeaderField: "Accept")
+    let cleanVer = SemanticVersion.parse(appVersion)?.canonicalVersionString ?? "5.2.0"
+    req.setValue("GeminiUsageMenuBar/\(cleanVer)", forHTTPHeaderField: "User-Agent")
+    if let cleanETag = sanitizeETag(etag) {
+      req.setValue(cleanETag, forHTTPHeaderField: "If-None-Match")
+    }
+    return req
+  }
+
+  static func makeAPIRequest(url: URL, appVersion: String, etag: String?) -> URLRequest {
+    var req = URLRequest(
+      url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeoutSec)
+    req.httpMethod = "GET"
+    req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    let cleanVer = SemanticVersion.parse(appVersion)?.canonicalVersionString ?? "5.2.0"
+    req.setValue("GeminiUsageMenuBar/\(cleanVer)", forHTTPHeaderField: "User-Agent")
+    if let cleanETag = sanitizeETag(etag) {
+      req.setValue(cleanETag, forHTTPHeaderField: "If-None-Match")
+    }
+    return req
+  }
+
+  static func parseLatestReleaseData(_ data: Data) -> ReleaseParseResult {
+    guard data.count <= maxResponseBytes else { return .invalidPayload("远端 Release 数据体积超限") }
+    guard let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data) else {
+      return .invalidPayload("远端 Release 数据格式异常")
+    }
+    if payload.draft == true || payload.prerelease == true {
+      return .ignoredNonStable
+    }
+    guard let rawTag = payload.tagName?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !rawTag.isEmpty,
+      let parsed = SemanticVersion.parse(rawTag)
+    else {
+      return .invalidPayload("远端 Release 缺少有效语义版本号")
+    }
+    guard parsed.isStable else {
+      return .ignoredNonStable
+    }
+    let canonVer = parsed.canonicalVersionString
+    let safeTag = sanitizeReleaseTag(rawTag) ?? "v\(canonVer)"
+    let safeURL = validatedReleaseURLString(
+      payload.htmlURL ?? releaseTagPageURLString(forTag: safeTag))
+    let summary = sanitizeReleaseSummary(
+      name: payload.name, body: payload.body, tagName: safeTag, version: canonVer)
+    return .stable(version: canonVer, tag: safeTag, urlString: safeURL, summary: summary)
+  }
+
+  static func parseTagsData(_ data: Data) -> TagsParseResult {
+    guard data.count <= maxResponseBytes else { return .invalidPayload("远端 Tags 数据体积超限") }
+    guard let tags = try? JSONDecoder().decode([GitHubTagPayload].self, from: data) else {
+      return .invalidPayload("远端 Tags 数据格式异常")
+    }
+    var best: (parsed: SemanticVersion.Parsed, rawTag: String)? = nil
+    var sawAnyValidSemver = false
+    for entry in tags {
+      let trimmed = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let parsed = SemanticVersion.parse(trimmed) else { continue }
+      sawAnyValidSemver = true
+      guard parsed.isStable, let safeTag = sanitizeReleaseTag(trimmed) else { continue }
+      if let curBest = best {
+        if parsed > curBest.parsed { best = (parsed, safeTag) }
+      } else {
+        best = (parsed, safeTag)
+      }
+    }
+    if let best {
+      let canonVer = best.parsed.canonicalVersionString
+      let safeURL = releaseTagPageURLString(forTag: best.rawTag)
+      return .stable(version: canonVer, tag: best.rawTag, urlString: safeURL)
+    }
+    if !tags.isEmpty && !sawAnyValidSemver {
+      return .invalidPayload("远端未找到有效语义版本标签")
+    }
+    return .noStableTags
+  }
+
+  private static func extractETag(from response: HTTPURLResponse) -> String? {
+    for (k, v) in response.allHeaderFields {
+      if String(describing: k).lowercased() == "etag" {
+        return sanitizeETag(String(describing: v))
+      }
+    }
+    return nil
+  }
+
+  static func classifyNetworkError(_ error: Error) -> (
+    kind: UpdateCheckFailureKind, shortText: String, alertMessage: String
+  ) {
+    if let urlErr = error as? URLError {
+      switch urlErr.code {
+      case .timedOut:
+        return (
+          .timeout, "连接 GitHub 请求超时",
+          "连接 GitHub 请求超时（8 秒），请稍后重试，或直接打开 Releases 页面查看最新版本。"
+        )
+      case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost,
+        .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff:
+        return (
+          .offline, "网络不可用，无法连接 GitHub",
+          "当前网络不可用或无法连接 GitHub，请检查网络连接后重试。"
+        )
+      default:
+        return (
+          .offline, "网络连接异常（\(urlErr.code.rawValue)）",
+          "连接 GitHub 时发生网络异常，请检查网络环境后重试，或直接打开 Releases 页面查看。"
+        )
+      }
+    }
+    return (
+      .offline, "网络连接异常",
+      "连接 GitHub 时发生网络异常，请稍后重试，或直接打开 Releases 页面查看。"
+    )
+  }
+
+  static func classifyHTTPStatus(_ statusCode: Int) -> (
+    kind: UpdateCheckFailureKind, shortText: String, alertMessage: String
+  ) {
+    if statusCode == 403 || statusCode == 429 {
+      return (
+        .rateLimited, "GitHub 接口限流（HTTP \(statusCode)）",
+        "GitHub 接口当前触发访问限流（HTTP \(statusCode)），请稍后再试，或直接打开 Releases 页面查看最新版本。"
+      )
+    }
+    if (500...599).contains(statusCode) {
+      return (
+        .serverError, "GitHub 服务暂时不可用（HTTP \(statusCode)）",
+        "GitHub 服务暂时不可用（HTTP \(statusCode)），请稍后再试，或直接打开 Releases 页面查看。"
+      )
+    }
+    return (
+      .httpError, "GitHub 接口异常（HTTP \(statusCode)）",
+      "GitHub 接口返回异常状态（HTTP \(statusCode)），无法确认最新版本，可直接打开 Releases 页面查看。"
+    )
+  }
+
+  static func evaluateOutcome(state: UpdateState, currentVersion: String) -> UpdateCheckOutcome {
+    if let latest = state.latestVersion,
+      SemanticVersion.isNewerStableRelease(latest, than: currentVersion)
+    {
+      return .updateAvailable(
+        latestVersion: latest,
+        releaseTag: state.releaseTag ?? "v\(latest)",
+        releaseURL: validatedReleaseURL(state.releaseURL),
+        releaseSummary: state.releaseSummary,
+        state: state
+      )
+    }
+    let cleanCur = SemanticVersion.parse(currentVersion)?.canonicalVersionString ?? currentVersion
+    return .upToDate(currentVersion: cleanCur, state: state)
+  }
+
+  static func mergeDismissedVersion(current: String?, incoming: String?) -> String? {
+    let cur = SemanticVersion.canonicalStableVersion(current)
+    let inc = SemanticVersion.canonicalStableVersion(incoming)
+    switch (cur, inc) {
+    case (let c?, let i?):
+      return SemanticVersion.compare(c, i) == .orderedDescending ? c : i
+    case (let c?, nil):
+      return c
+    case (nil, let i?):
+      return i
+    case (nil, nil):
+      return nil
+    }
+  }
+
+  private static func latestDismissedVersionOnDisk(fallback: String?, stateURL: URL) -> String? {
+    let disk = loadState(from: stateURL).dismissedVersion
+    return mergeDismissedVersion(current: disk, incoming: fallback)
+  }
+
+  private static func persistFailure(
+    prev: UpdateState, nowMs: Double, kind: UpdateCheckFailureKind, shortText: String,
+    alertMessage: String, stateURL: URL
+  ) -> UpdateCheckOutcome {
+    let dismissed = latestDismissedVersionOnDisk(fallback: prev.dismissedVersion, stateURL: stateURL)
+    let failedState = UpdateState(
+      schemaVersion: UpdateState.currentSchemaVersion,
+      etag: prev.etag,
+      checkedAtMs: prev.checkedAtMs,
+      lastAttemptAtMs: nowMs,
+      latestVersion: prev.latestVersion,
+      releaseTag: prev.releaseTag,
+      releaseURL: prev.releaseURL,
+      releaseSummary: prev.releaseSummary,
+      dismissedVersion: dismissed,
+      lastError: shortText
+    ).sanitized()
+    saveState(failedState, to: stateURL)
+    return .failed(kind: kind, message: alertMessage, state: failedState)
+  }
+
+  private static func performAPIFallbackCheck(
+    prev: UpdateState,
+    currentVersion: String,
+    nowMs: Double,
+    stateURL: URL,
+    transport: any UpdateHTTPTransport,
+    primaryFailure: (kind: UpdateCheckFailureKind, shortText: String, alertMessage: String)?
+  ) async -> UpdateCheckOutcome {
+    let releaseReq = makeAPIRequest(
+      url: latestReleaseAPIURL, appVersion: currentVersion, etag: nil)
+    let releaseData: Data
+    let releaseResp: HTTPURLResponse
+    do {
+      (releaseData, releaseResp) = try await transport.send(releaseReq)
+    } catch {
+      let info = primaryFailure ?? classifyNetworkError(error)
+      return persistFailure(
+        prev: prev, nowMs: nowMs, kind: info.kind, shortText: info.shortText,
+        alertMessage: info.alertMessage, stateURL: stateURL)
+    }
+
+    switch releaseResp.statusCode {
+    case 200:
+      switch parseLatestReleaseData(releaseData) {
+      case .stable(let ver, let tag, let urlStr, let summary):
+        let dismissed = latestDismissedVersionOnDisk(
+          fallback: prev.dismissedVersion, stateURL: stateURL)
+        let next = UpdateState(
+          schemaVersion: UpdateState.currentSchemaVersion,
+          etag: nil,
+          checkedAtMs: nowMs,
+          lastAttemptAtMs: nowMs,
+          latestVersion: ver,
+          releaseTag: tag,
+          releaseURL: urlStr,
+          releaseSummary: summary,
+          dismissedVersion: dismissed,
+          lastError: nil
+        ).sanitized()
+        saveState(next, to: stateURL)
+        return evaluateOutcome(state: next, currentVersion: currentVersion)
+
+      case .ignoredNonStable:
+        let dismissed = latestDismissedVersionOnDisk(
+          fallback: prev.dismissedVersion, stateURL: stateURL)
+        let next = UpdateState(
+          schemaVersion: UpdateState.currentSchemaVersion,
+          etag: nil,
+          checkedAtMs: nowMs,
+          lastAttemptAtMs: nowMs,
+          latestVersion: nil,
+          releaseTag: nil,
+          releaseURL: nil,
+          releaseSummary: nil,
+          dismissedVersion: dismissed,
+          lastError: nil
+        ).sanitized()
+        saveState(next, to: stateURL)
+        return evaluateOutcome(state: next, currentVersion: currentVersion)
+
+      case .invalidPayload(let shortErr):
+        return persistFailure(
+          prev: prev, nowMs: nowMs, kind: .invalidPayload, shortText: shortErr,
+          alertMessage: "远端返回的版本数据格式异常，无法确认最新版本，可直接打开 Releases 页面查看。",
+          stateURL: stateURL)
+      }
+
+    case 404:
+      let tagsReq = makeAPIRequest(url: tagsAPIURL, appVersion: currentVersion, etag: nil)
+      let tagsData: Data
+      let tagsResp: HTTPURLResponse
+      do {
+        (tagsData, tagsResp) = try await transport.send(tagsReq)
+      } catch {
+        let info = primaryFailure ?? classifyNetworkError(error)
+        return persistFailure(
+          prev: prev, nowMs: nowMs, kind: info.kind, shortText: info.shortText,
+          alertMessage: info.alertMessage, stateURL: stateURL)
+      }
+
+      switch tagsResp.statusCode {
+      case 200:
+        switch parseTagsData(tagsData) {
+        case .stable(let ver, let tag, let urlStr):
+          let dismissed = latestDismissedVersionOnDisk(
+            fallback: prev.dismissedVersion, stateURL: stateURL)
+          let next = UpdateState(
+            schemaVersion: UpdateState.currentSchemaVersion,
+            etag: nil,
+            checkedAtMs: nowMs,
+            lastAttemptAtMs: nowMs,
+            latestVersion: ver,
+            releaseTag: tag,
+            releaseURL: urlStr,
+            releaseSummary: nil,
+            dismissedVersion: dismissed,
+            lastError: nil
+          ).sanitized()
+          saveState(next, to: stateURL)
+          return evaluateOutcome(state: next, currentVersion: currentVersion)
+
+        case .noStableTags:
+          let dismissed = latestDismissedVersionOnDisk(
+            fallback: prev.dismissedVersion, stateURL: stateURL)
+          let next = UpdateState(
+            schemaVersion: UpdateState.currentSchemaVersion,
+            etag: nil,
+            checkedAtMs: nowMs,
+            lastAttemptAtMs: nowMs,
+            latestVersion: nil,
+            releaseTag: nil,
+            releaseURL: nil,
+            releaseSummary: nil,
+            dismissedVersion: dismissed,
+            lastError: nil
+          ).sanitized()
+          saveState(next, to: stateURL)
+          return evaluateOutcome(state: next, currentVersion: currentVersion)
+
+        case .invalidPayload(let shortErr):
+          return persistFailure(
+            prev: prev, nowMs: nowMs, kind: .invalidPayload, shortText: shortErr,
+            alertMessage: "远端返回的版本标签数据异常，无法确认最新版本，可直接打开 Releases 页面查看。",
+            stateURL: stateURL)
+        }
+
+      default:
+        let info = primaryFailure ?? classifyHTTPStatus(tagsResp.statusCode)
+        return persistFailure(
+          prev: prev, nowMs: nowMs, kind: info.kind, shortText: info.shortText,
+          alertMessage: info.alertMessage, stateURL: stateURL)
+      }
+
+    default:
+      let info = primaryFailure ?? classifyHTTPStatus(releaseResp.statusCode)
+      return persistFailure(
+        prev: prev, nowMs: nowMs, kind: info.kind, shortText: info.shortText,
+        alertMessage: info.alertMessage, stateURL: stateURL)
+    }
+  }
+
+  static func performCheck(
+    currentVersion: String,
+    manual: Bool,
+    nowMs: Double = Date().timeIntervalSince1970 * 1000,
+    stateURL: URL = BridgePaths.updateStateURL,
+    transport: any UpdateHTTPTransport = URLSessionUpdateTransport.shared
+  ) async -> UpdateCheckOutcome {
+    let prev = loadState(from: stateURL)
+    if !manual && !shouldAutoCheck(state: prev, nowMs: nowMs) {
+      return .skippedCooldown(prev)
+    }
+
+    // Primary channel: rate-limit-free GitHub Releases Atom Feed (covers Releases & Tags + ETag 304)
+    let feedReq = makeFeedRequest(appVersion: currentVersion, etag: prev.etag)
+    let feedData: Data
+    let feedResp: HTTPURLResponse
+    do {
+      (feedData, feedResp) = try await transport.send(feedReq)
+    } catch {
+      let info = classifyNetworkError(error)
+      return persistFailure(
+        prev: prev, nowMs: nowMs, kind: info.kind, shortText: info.shortText,
+        alertMessage: info.alertMessage, stateURL: stateURL)
+    }
+
+    switch feedResp.statusCode {
+    case 304 where prev.etag != nil && prev.checkedAtMs > 0:
+      let dismissed = latestDismissedVersionOnDisk(
+        fallback: prev.dismissedVersion, stateURL: stateURL)
+      let renewed = UpdateState(
+        schemaVersion: UpdateState.currentSchemaVersion,
+        etag: extractETag(from: feedResp) ?? prev.etag,
+        checkedAtMs: nowMs,
+        lastAttemptAtMs: nowMs,
+        latestVersion: prev.latestVersion,
+        releaseTag: prev.releaseTag,
+        releaseURL: prev.releaseURL,
+        releaseSummary: prev.releaseSummary,
+        dismissedVersion: dismissed,
+        lastError: nil
+      ).sanitized()
+      saveState(renewed, to: stateURL)
+      return evaluateOutcome(state: renewed, currentVersion: currentVersion)
+
+    case 200:
+      let feedETag = extractETag(from: feedResp)
+      switch parseReleasesFeedData(feedData) {
+      case .stable(let ver, let tag, let urlStr, let summary):
+        let dismissed = latestDismissedVersionOnDisk(
+          fallback: prev.dismissedVersion, stateURL: stateURL)
+        let next = UpdateState(
+          schemaVersion: UpdateState.currentSchemaVersion,
+          etag: feedETag,
+          checkedAtMs: nowMs,
+          lastAttemptAtMs: nowMs,
+          latestVersion: ver,
+          releaseTag: tag,
+          releaseURL: urlStr,
+          releaseSummary: summary,
+          dismissedVersion: dismissed,
+          lastError: nil
+        ).sanitized()
+        saveState(next, to: stateURL)
+        return evaluateOutcome(state: next, currentVersion: currentVersion)
+
+      case .noStableEntries:
+        let dismissed = latestDismissedVersionOnDisk(
+          fallback: prev.dismissedVersion, stateURL: stateURL)
+        let next = UpdateState(
+          schemaVersion: UpdateState.currentSchemaVersion,
+          etag: feedETag,
+          checkedAtMs: nowMs,
+          lastAttemptAtMs: nowMs,
+          latestVersion: nil,
+          releaseTag: nil,
+          releaseURL: nil,
+          releaseSummary: nil,
+          dismissedVersion: dismissed,
+          lastError: nil
+        ).sanitized()
+        saveState(next, to: stateURL)
+        return evaluateOutcome(state: next, currentVersion: currentVersion)
+
+      case .invalidPayload(let shortErr):
+        return await performAPIFallbackCheck(
+          prev: prev, currentVersion: currentVersion, nowMs: nowMs, stateURL: stateURL,
+          transport: transport,
+          primaryFailure: (
+            .invalidPayload, shortErr,
+            "远端返回的版本数据格式异常，无法确认最新版本，可直接打开 Releases 页面查看。"
+          ))
+      }
+
+    default:
+      let primaryInfo = classifyHTTPStatus(feedResp.statusCode)
+      return await performAPIFallbackCheck(
+        prev: prev, currentVersion: currentVersion, nowMs: nowMs, stateURL: stateURL,
+        transport: transport, primaryFailure: primaryInfo)
+    }
   }
 }

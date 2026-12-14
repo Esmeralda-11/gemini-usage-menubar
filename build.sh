@@ -7,8 +7,8 @@ DISPLAY_NAME="Gemini 用量"
 BUNDLE_ID="com.esmeralda.gemini-usage-menubar"
 HOST_NAME="com.esmeralda.gemini_usage_bridge"
 EXT_ID="nnicicidikekpkldgibphoolhpaaegjg"
-VERSION="5.1.0"
-BUILD_NUMBER="51"
+VERSION="5.2.0"
+BUILD_NUMBER="52"
 ARCH="$(uname -m)"
 
 RUN_TEST=0

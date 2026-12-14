@@ -59,7 +59,7 @@ enum TimeFormatterHelper {
 
 @MainActor
 final class UsageViewModel: ObservableObject {
-  static let fallbackAppVersion = "5.1.0"
+  static let fallbackAppVersion = "5.2.0"
   static var bundleShortVersion: String {
     let raw =
       (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
@@ -76,6 +76,8 @@ final class UsageViewModel: ObservableObject {
   @Published var profiles: [ChromeProfileInfo] = []
   @Published var activeProfile: ChromeProfileInfo? = nil
   @Published var snapshot: UsageSnapshot = .empty
+  @Published var updateState: UpdateState = .empty
+  @Published var isCheckingUpdate = false
   @Published var bridgeConnected = false
   @Published var connectedExtVersion: String? = nil
   @Published var isRefreshing = false
@@ -89,6 +91,7 @@ final class UsageViewModel: ObservableObject {
   var onMenuBarNeedsUpdate: (() -> Void)?
 
   private var tickTimer: Timer?, inFlightProfileDirs: Set<String> = []
+  private var inFlightUpdateTask: Task<UpdateCheckOutcome, Never>? = nil
   private var reloadDebounceItem: DispatchWorkItem?, copiedURLResetItem: DispatchWorkItem?,
     copiedPathResetItem: DispatchWorkItem?
   nonisolated(unsafe) private var stateDirSource: DispatchSourceFileSystemObject?
@@ -103,7 +106,8 @@ final class UsageViewModel: ObservableObject {
     previewSnapshot: UsageSnapshot? = nil, previewConfig: SharedConfig? = nil,
     previewProfiles: [ChromeProfileInfo]? = nil, previewConnected: Bool = true,
     previewRefreshing: Bool = false, previewNowMs: Double? = nil,
-    previewExtVersion: String? = nil, previewAppVersion: String? = nil
+    previewExtVersion: String? = nil, previewAppVersion: String? = nil,
+    previewUpdateState: UpdateState? = nil
   ) {
     self.chromeBaseDir = ChromeProfileScanner.defaultChromeBaseDir
     self.appShortVersion = previewAppVersion ?? Self.bundleShortVersion
@@ -113,6 +117,7 @@ final class UsageViewModel: ObservableObject {
       self.previewMode = true
       self.config = cfg
       self.snapshot = previewSnapshot.sanitized(nowMs: t)
+      self.updateState = (previewUpdateState ?? .empty).sanitized()
       self.bridgeConnected = previewConnected
       self.connectedExtVersion = previewExtVersion
       self.isRefreshing = previewRefreshing
@@ -137,9 +142,9 @@ final class UsageViewModel: ObservableObject {
     }
   }
 
-  init(chromeBaseDir: URL, enableWatchers: Bool = false) {
+  init(chromeBaseDir: URL, appVersion: String? = nil, enableWatchers: Bool = false) {
     self.chromeBaseDir = chromeBaseDir
-    self.appShortVersion = Self.bundleShortVersion
+    self.appShortVersion = appVersion ?? Self.bundleShortVersion
     self.previewMode = false
     BridgePaths.ensureSecureStateDirs()
     self.config = SharedConfigStore.shared.load()
@@ -181,6 +186,28 @@ final class UsageViewModel: ObservableObject {
   }
   var extensionDriftNoticeText: String? {
     hasExtensionVersionDrift ? "扩展仍为旧版，请在 Chrome 扩展页点 ↻ 刷新" : nil
+  }
+
+  var visibleUpdateVersion: String? {
+    updateState.availableNewVersion(currentVersion: appShortVersion, includeDismissed: false)
+  }
+  var anyNewUpdateVersion: String? {
+    updateState.availableNewVersion(currentVersion: appShortVersion, includeDismissed: true)
+  }
+  var visibleUpdateReleaseURL: URL {
+    AppUpdateChecker.validatedReleaseURL(updateState.releaseURL)
+  }
+  var visibleUpdateSummary: String? {
+    visibleUpdateVersion != nil ? updateState.releaseSummary : nil
+  }
+  var updateNoticeText: String? {
+    visibleUpdateVersion.map { "发现新版本 v\($0)" }
+  }
+  var statusBarTooltipText: String {
+    let tag = shouldShowActiveProfileChip ? "「\(activeProfileDisplayName)」 · " : ""
+    let statusPart = bridgeConnected ? relativeUpdatedText : footerStatusText
+    let updatePart = visibleUpdateVersion.map { " · 可更新 v\($0)" } ?? ""
+    return "Gemini 用量（\(tag)\(statusPart)\(updatePart) · 左键查看 · 右键设置）"
   }
 
   var cooldownProgress: Double {
@@ -464,6 +491,11 @@ final class UsageViewModel: ObservableObject {
       snapshot = .empty
       changed = true
     }
+    let loadedUpdate = AppUpdateChecker.loadState()
+    if loadedUpdate != updateState {
+      updateState = loadedUpdate
+      changed = true
+    }
     if changed { onMenuBarNeedsUpdate?() }
   }
 
@@ -616,6 +648,93 @@ final class UsageViewModel: ObservableObject {
     NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?
       .activate()
   }
+
+  func dismissAvailableUpdate() {
+    guard let ver = visibleUpdateVersion else { return }
+    let next = updateState.withDismissedVersion(ver)
+    updateState = next
+    if !previewMode { AppUpdateChecker.saveState(next) }
+    onMenuBarNeedsUpdate?()
+  }
+
+  func openUpdateReleasePage(url: URL? = nil) {
+    let target = AppUpdateChecker.validatedReleaseURL(
+      (url ?? visibleUpdateReleaseURL).absoluteString)
+    NSWorkspace.shared.open(target)
+  }
+
+  private func applyUpdateCheckOutcome(_ outcome: UpdateCheckOutcome) {
+    switch outcome {
+    case .skippedCooldown(let st), .upToDate(_, let st), .failed(_, _, let st),
+      .updateAvailable(_, _, _, _, let st):
+      let mergedDismissed = AppUpdateChecker.mergeDismissedVersion(
+        current: updateState.dismissedVersion, incoming: st.dismissedVersion)
+      let merged =
+        (mergedDismissed == st.dismissedVersion)
+        ? st : st.withDismissedVersion(mergedDismissed)
+      if merged != st && !previewMode {
+        AppUpdateChecker.saveState(merged)
+      }
+      if merged != updateState {
+        updateState = merged
+        onMenuBarNeedsUpdate?()
+      }
+    }
+  }
+
+  func triggerSilentUpdateCheckIfNeeded(
+    transport: any UpdateHTTPTransport = URLSessionUpdateTransport.shared
+  ) {
+    guard !previewMode, inFlightUpdateTask == nil else { return }
+    let curNow = Date().timeIntervalSince1970 * 1000
+    nowMs = curNow
+    let diskState = AppUpdateChecker.loadState()
+    if diskState != updateState {
+      updateState = diskState
+      onMenuBarNeedsUpdate?()
+    }
+    guard AppUpdateChecker.shouldAutoCheck(state: diskState, nowMs: curNow) else { return }
+    let ver = appShortVersion
+    let task = Task { [ver, transport] () -> UpdateCheckOutcome in
+      await AppUpdateChecker.performCheck(currentVersion: ver, manual: false, transport: transport)
+    }
+    inFlightUpdateTask = task
+    Task { @MainActor [weak self] in
+      let outcome = await task.value
+      guard let self else { return }
+      if self.inFlightUpdateTask == task { self.inFlightUpdateTask = nil }
+      self.applyUpdateCheckOutcome(outcome)
+    }
+  }
+
+  func performManualUpdateCheck(
+    transport: any UpdateHTTPTransport = URLSessionUpdateTransport.shared
+  ) async -> UpdateCheckOutcome? {
+    guard !isCheckingUpdate else { return nil }
+    isCheckingUpdate = true
+    defer { isCheckingUpdate = false }
+
+    if let existing = inFlightUpdateTask {
+      let existingOutcome = await existing.value
+      if inFlightUpdateTask == existing { inFlightUpdateTask = nil }
+      if case .skippedCooldown = existingOutcome {
+        // Proceed with an immediate manual check bypassing 24h cooldown
+      } else {
+        applyUpdateCheckOutcome(existingOutcome)
+        return existingOutcome
+      }
+    }
+
+    let ver = appShortVersion
+    let task = Task { [ver, transport] () -> UpdateCheckOutcome in
+      await AppUpdateChecker.performCheck(currentVersion: ver, manual: true, transport: transport)
+    }
+    inFlightUpdateTask = task
+    let outcome = await task.value
+    if inFlightUpdateTask == task { inFlightUpdateTask = nil }
+    applyUpdateCheckOutcome(outcome)
+    return outcome
+  }
 }
 
 // MARK: - Menu Bar Icon, Menu Formatters, AppDelegate & CLI Entry
@@ -720,6 +839,7 @@ enum MenuTitleFormatter {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   private var statusItem: NSStatusItem!, popover: NSPopover!
   private let viewModel = UsageViewModel()
+  private var isPresentingUpdateAlert = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     if let bid = Bundle.main.bundleIdentifier {
@@ -823,10 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       : ((!viewModel.bridgeConnected && !snap.hasData)
         ? 0.48
         : ((!viewModel.bridgeConnected || allExp) ? 0.68 : (snap.anyExpired(at: now) ? 0.75 : 1.0)))
-    let tag =
-      viewModel.shouldShowActiveProfileChip ? "「\(viewModel.activeProfileDisplayName)」 · " : ""
-    btn.toolTip =
-      "Gemini 用量（\(tag)\(viewModel.bridgeConnected ? viewModel.relativeUpdatedText : viewModel.footerStatusText) · 左键查看 · 右键设置）"
+    btn.toolTip = viewModel.statusBarTooltipText
   }
 
   @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
@@ -847,7 +964,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     viewModel.startTicking()
     popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
     popover.contentViewController?.view.window?.makeKey()
-    if triggerAutoRefresh { viewModel.requestRefreshIfAllowed(manual: false) }
+    if triggerAutoRefresh {
+      viewModel.requestRefreshIfAllowed(manual: false)
+      viewModel.triggerSilentUpdateCheckIfNeeded()
+    }
   }
 
   func popoverDidClose(_ notification: Notification) {
@@ -922,6 +1042,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     viewModel.reloadFromDisk()
     let menu = NSMenu()
     let cfg = viewModel.config
+    if let newVer = viewModel.visibleUpdateVersion {
+      menu.addItem(item("发现新版本 v\(newVer) · 前往更新", #selector(openDetectedUpdateReleasePage)))
+      menu.addItem(.separator())
+    }
     menu.addItem(
       item(
         "菜单栏显示百分比", #selector(toggleMenuBarPercent), checked: cfg.menuBarStyle == "sparkle_percent")
@@ -951,9 +1075,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item("开机自动启动", #selector(toggleLaunchAtLogin), checked: LaunchAtLoginHelper.isEnabled))
     }
     menu.addItem(item("打开扩展目录", #selector(openExtensionFolder)))
+    let updateBusy = viewModel.isCheckingUpdate || isPresentingUpdateAlert
+    let checkUpdateItem = item(
+      viewModel.isCheckingUpdate ? "正在检查更新…" : "检查更新…",
+      updateBusy ? nil : #selector(checkForUpdatesManually))
+    if updateBusy { checkUpdateItem.isEnabled = false }
+    menu.addItem(checkUpdateItem)
     menu.addItem(.separator())
     menu.addItem(item("退出", #selector(quitApp), key: "q"))
     menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchorView.bounds.height + 6), in: anchorView)
+  }
+
+  @objc private func openDetectedUpdateReleasePage() {
+    viewModel.openUpdateReleasePage()
+  }
+
+  @objc private func checkForUpdatesManually() {
+    if popover.isShown { popover.performClose(nil) }
+    guard !viewModel.isCheckingUpdate, !isPresentingUpdateAlert else { return }
+    Task { @MainActor [weak self] in
+      guard let self, let outcome = await self.viewModel.performManualUpdateCheck() else { return }
+      self.presentManualUpdateAlert(for: outcome)
+    }
+  }
+
+  private func presentManualUpdateAlert(for outcome: UpdateCheckOutcome) {
+    guard !isPresentingUpdateAlert else { return }
+    isPresentingUpdateAlert = true
+    defer { isPresentingUpdateAlert = false }
+
+    let resolvedOutcome: UpdateCheckOutcome
+    if case .skippedCooldown(let st) = outcome {
+      if st.checkedAtMs > 0 {
+        resolvedOutcome = AppUpdateChecker.evaluateOutcome(
+          state: st, currentVersion: viewModel.appShortVersion)
+      } else {
+        resolvedOutcome = .failed(
+          kind: .httpError,
+          message: "尚未完成远程版本核验，请稍后重试，或直接打开 Releases 页面查看最新版本。",
+          state: st)
+      }
+    } else {
+      resolvedOutcome = outcome
+    }
+
+    NSApp.activate(ignoringOtherApps: true)
+    let a = NSAlert()
+    switch resolvedOutcome {
+    case .updateAvailable(let latestVersion, _, let releaseURL, let summary, _):
+      a.alertStyle = .informational
+      a.messageText = "发现新版本 v\(latestVersion)"
+      var info = "当前版本：v\(viewModel.appShortVersion)\n最新版本：v\(latestVersion)"
+      if let summary, !summary.isEmpty {
+        info += "\n更新说明：\(summary)"
+      }
+      info += "\n\n前往 GitHub 下载并执行构建更新后，请在 Chrome 扩展管理页点击 ↻ 刷新扩展。"
+      a.informativeText = info
+      a.addButton(withTitle: "前往更新")
+      a.addButton(withTitle: "稍后")
+      if a.runModal() == .alertFirstButtonReturn {
+        viewModel.openUpdateReleasePage(url: releaseURL)
+      }
+
+    case .upToDate(let currentVersion, _):
+      a.alertStyle = .informational
+      a.messageText = "当前已是最新版本（v\(currentVersion)）"
+      a.informativeText = "你正在使用最新正式版 Gemini 用量菜单栏。"
+      a.addButton(withTitle: "好")
+      a.runModal()
+
+    case .failed(_, let message, _):
+      a.alertStyle = .warning
+      a.messageText = "检查更新未完成"
+      a.informativeText = message
+      a.addButton(withTitle: "打开 Releases 页")
+      a.addButton(withTitle: "关闭")
+      if a.runModal() == .alertFirstButtonReturn {
+        viewModel.openUpdateReleasePage(url: AppUpdateChecker.releasesPageURL)
+      }
+
+    case .skippedCooldown:
+      a.alertStyle = .warning
+      a.messageText = "检查更新未完成"
+      a.informativeText = "尚未完成远程版本核验，请稍后重试，或直接打开 Releases 页面查看最新版本。"
+      a.addButton(withTitle: "打开 Releases 页")
+      a.addButton(withTitle: "关闭")
+      if a.runModal() == .alertFirstButtonReturn {
+        viewModel.openUpdateReleasePage(url: AppUpdateChecker.releasesPageURL)
+      }
+    }
   }
 
   @objc private func openSyncRulesSheet() {
